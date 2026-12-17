@@ -1,0 +1,29 @@
+document:
+  dsl: '1.0.0'
+  namespace: cms
+  name: authors-create
+  version: '1.0.0'
+  title: Create an author
+  summary: Creates an author and returns it with its generated id.
+  metadata:
+    http:
+      path: /api/authors
+      method: POST
+input:
+  schema:
+    format: json
+    document:
+      type: object
+      required: [name, email]
+      properties:
+        name: { type: string, minLength: 1 }
+        email: { type: string, format: email }
+        bio: { type: string }
+do:
+  - create:
+      call: authors.store
+      with:
+        operation: create
+        author: '${ { name: .name, email: .email, bio: .bio } }'
+      output:
+        as: '${ { httpResponse: { status: 201, headers: { location: ("/api/authors/" + .id) }, body: . } } }'

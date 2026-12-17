@@ -27,7 +27,7 @@ pub use ows_dsl::workflow_id;
 pub use ows_dsl::Workflow;
 pub use ows_dsl::WorkflowId;
 pub use process::TokioProcessRunner;
-pub use runtime::{ExecutionHandle, Runtime, RuntimeBuilder, WorkflowInput};
+pub use runtime::{ExecutionCanceller, ExecutionHandle, Runtime, RuntimeBuilder, WorkflowInput};
 pub use schedule::ScheduleSet;
 
 /// Re-exports of the official SDK models, used throughout the runtime.

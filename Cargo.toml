@@ -20,6 +20,7 @@ members = [
     "crates/ows-testing",
     "crates/ows-cli",
     "crates/ows-workflow-editor",
+    "crates/ows-axum",
     "playground",
     "examples",
 ]

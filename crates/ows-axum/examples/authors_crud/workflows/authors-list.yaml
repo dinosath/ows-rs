@@ -1,0 +1,28 @@
+document:
+  dsl: '1.0.0'
+  namespace: cms
+  name: authors-list
+  version: '1.0.0'
+  title: List authors
+  summary: Lists every author.
+  metadata:
+    http:
+      path: /api/authors
+      method: GET
+do:
+  - list:
+      call: authors.store
+      with:
+        operation: list
+output:
+  schema:
+    format: json
+    document:
+      type: array
+      items:
+        type: object
+        properties:
+          id: { type: string }
+          name: { type: string }
+          email: { type: string }
+          bio: { type: string }

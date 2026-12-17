@@ -1,0 +1,25 @@
+document:
+  dsl: '1.0.0'
+  namespace: cms
+  name: authors-read
+  version: '1.0.0'
+  title: Read an author
+  summary: Returns the author with the given id, or 404.
+  metadata:
+    http:
+      path: /api/authors/{id}
+      method: GET
+input:
+  schema:
+    format: json
+    document:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string }
+do:
+  - read:
+      call: authors.store
+      with:
+        operation: read
+        id: ${ .id }

@@ -1,0 +1,27 @@
+document:
+  dsl: '1.0.0'
+  namespace: cms
+  name: authors-delete
+  version: '1.0.0'
+  title: Delete an author
+  summary: Deletes the author with the given id, or returns 404.
+  metadata:
+    http:
+      path: /api/authors/{id}
+      method: DELETE
+input:
+  schema:
+    format: json
+    document:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string }
+do:
+  - delete:
+      call: authors.store
+      with:
+        operation: delete
+        id: ${ .id }
+      output:
+        as: '${ { httpResponse: { status: 204 } } }'

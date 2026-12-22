@@ -2,16 +2,22 @@
 //! function, and no-op adapters.
 
 use std::collections::HashMap;
+#[cfg(feature = "http")]
 use std::sync::Arc;
 
 #[cfg(feature = "http")]
 use base64::Engine as _;
+#[cfg(feature = "http")]
+use ows_core::{ErrorKind, ProblemDetails, StandardErrorType};
 use ows_core::{
-    ErrorKind, ExpressionContext, ProblemDetails, ProcessResult, ProcessRunner, ServiceInvoker,
-    ServiceRequest, ServiceResponse, StandardErrorType, WorkflowError,
+    ExpressionContext, ProcessResult, ProcessRunner, ServiceInvoker, ServiceRequest,
+    ServiceResponse, WorkflowError,
 };
-use serde_json::{json, Map, Value};
+use serde_json::Value;
+#[cfg(feature = "http")]
+use serde_json::{json, Map};
 
+#[cfg(feature = "http")]
 use crate::runtime::RuntimeInner;
 
 /// A request to invoke a workflow function.
@@ -51,6 +57,7 @@ impl OpenApiInvoker {
     }
 }
 
+#[cfg(feature = "http")]
 #[async_trait::async_trait]
 impl FunctionInvoker for OpenApiInvoker {
     async fn invoke(&self, req: FunctionRequest<'_>) -> Result<Value, WorkflowError> {
@@ -317,6 +324,7 @@ impl HttpServiceInvoker {
     }
 }
 
+#[cfg(feature = "http")]
 #[async_trait::async_trait]
 impl FunctionInvoker for HttpServiceInvoker {
     async fn invoke(&self, req: FunctionRequest<'_>) -> Result<Value, WorkflowError> {

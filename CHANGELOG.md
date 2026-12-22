@@ -4,6 +4,23 @@
 
 ### Added
 
+- `ows-axum`: Axum 0.8 integration. Workflows declaring
+  `document.metadata.http` become custom routes (flat input mapping,
+  `httpResponse` envelopes, RFC 9457 problem responses); a generic `/flow`
+  runner API (exec sync/async, cancel, definitions, instances, health);
+  pluggable `WorkflowExecutor` hook; `DynamicWorkflowRouter` hot reload;
+  `WorkflowDirectoryLoader` with polling watcher; OpenAPI 3.1 generation; and
+  an authors CRUD example that doubles as the test suite.
+- `ows`: `Runtime::execute_with_id` and `ExecutionHandle::canceller`. Executions
+  started with `Runtime::execute` now persist under the same id as the
+  returned handle.
+- `ows-dsl`: `document.metadata` is preserved by lifting it into the SDK's
+  root `metadata` field during parsing.
+
+### Fixed
+
+- `ows` builds without warnings with `--no-default-features`.
+
 - OWS runtime workspace with library-first architecture.
 - `ows-core`: typed errors (ProblemDetails, WorkflowError), injectable
   clocks/RNG/UUIDs, `RuntimePolicy`, `ExecutionStore`, service/event/scheduler

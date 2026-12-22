@@ -186,6 +186,35 @@ impl ExecutionHandle {
     pub fn cancel(&self) {
         self.cancel.cancel();
     }
+
+    /// Returns a cloneable handle that can cancel this execution after the
+    /// [`ExecutionHandle`] itself has been consumed by [`ExecutionHandle::wait`].
+    pub fn canceller(&self) -> ExecutionCanceller {
+        ExecutionCanceller {
+            cancel: self.cancel.clone(),
+        }
+    }
+}
+
+/// A cloneable cancellation handle for a running execution.
+///
+/// Obtained from [`ExecutionHandle::canceller`]; useful when one task awaits
+/// the execution while another (e.g. an HTTP cancel endpoint) may cancel it.
+#[derive(Clone)]
+pub struct ExecutionCanceller {
+    cancel: Arc<Cancellation>,
+}
+
+impl ExecutionCanceller {
+    /// Requests cancellation of the workflow.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Returns `true` once cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
 }
 
 /// A `Runtime` executes compiled OWS workflows.
@@ -335,17 +364,34 @@ impl Runtime {
         workflow: Arc<CompiledWorkflow>,
         input: serde_json::Value,
     ) -> Result<ExecutionHandle, WorkflowError> {
+        let execution_id = self.inner.uuid.new_v4().to_string();
+        self.execute_with_id(workflow, input, execution_id).await
+    }
+
+    /// Executes a compiled workflow using a caller-provided execution id.
+    ///
+    /// The id is used for lifecycle events and for the records persisted in
+    /// the configured [`ExecutionStore`], so hosts (e.g. HTTP adapters) can
+    /// hand out the id before the execution starts.
+    pub async fn execute_with_id(
+        &self,
+        workflow: Arc<CompiledWorkflow>,
+        input: serde_json::Value,
+        execution_id: impl Into<String>,
+    ) -> Result<ExecutionHandle, WorkflowError> {
         let inner = self.inner.clone();
-        let execution_id = inner.uuid.new_v4().to_string();
+        let execution_id = execution_id.into();
         let cancel = Arc::new(Cancellation::new());
         let (tx, rx) = oneshot::channel();
 
         let inner_exec = inner.clone();
         let workflow_exec = workflow.clone();
         let cancel_exec = cancel.clone();
+        let id_exec = execution_id.clone();
 
         tokio::spawn(async move {
-            let result = run_with_cancel(inner_exec, workflow_exec, input, cancel_exec).await;
+            let result =
+                run_with_cancel(inner_exec, workflow_exec, input, cancel_exec, id_exec).await;
             let _ = tx.send(result);
         });
 
@@ -579,10 +625,20 @@ async fn run_with_cancel(
     workflow: Arc<CompiledWorkflow>,
     input: serde_json::Value,
     cancel: Arc<Cancellation>,
+    execution_id: String,
 ) -> Result<serde_json::Value, WorkflowError> {
     let workflow_timeout = workflow.timeout;
     let cancel_for_exec = cancel.clone();
-    let mut result_fut = Box::pin(engine::execute(inner, workflow, input, cancel_for_exec));
+    let mut result_fut = Box::pin(engine::execute_with(
+        inner,
+        workflow,
+        input,
+        cancel_for_exec,
+        engine::ExecutionOptions {
+            execution_id: Some(execution_id),
+            resume: None,
+        },
+    ));
 
     let execution = async {
         tokio::select! {
@@ -617,6 +673,7 @@ pub struct RuntimeBuilder {
     scheduler: Option<Arc<dyn Scheduler>>,
     secrets: Arc<dyn SecretResolver>,
     catalog: Option<Arc<dyn crate::catalog::CatalogResolver>>,
+    #[cfg_attr(not(feature = "validation"), allow(dead_code))]
     enable_schema_validation: bool,
 }
 
@@ -753,8 +810,6 @@ impl RuntimeBuilder {
         } else {
             None
         };
-        #[cfg(not(feature = "validation"))]
-        let validator = ();
 
         let inner = Arc::new(RuntimeInner {
             expression: self

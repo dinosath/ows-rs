@@ -137,8 +137,40 @@ pub fn from_json(json: &str) -> Result<WorkflowDefinition, DefinitionError> {
 ///
 /// Currently this injects the default `fork.compete: false` where omitted (the
 /// spec defaults `compete` to `false`, but the SDK model requires the field).
+///
+/// It also lifts `document.metadata` (where the OWS DSL places workflow
+/// metadata) into the root-level `metadata` field that the SDK model
+/// preserves, so the metadata survives parsing. When both are present they
+/// are merged, with `document.metadata` entries taking precedence.
 pub fn normalize_definition(value: &mut serde_json::Value) {
+    lift_document_metadata(value);
     normalize_scope(value);
+}
+
+fn lift_document_metadata(value: &mut serde_json::Value) {
+    let Value::Object(root) = value else {
+        return;
+    };
+    let lifted = match root.get_mut("document") {
+        Some(Value::Object(document)) => match document.get("metadata") {
+            Some(Value::Object(_)) => document.remove("metadata"),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(Value::Object(lifted)) = lifted else {
+        return;
+    };
+    match root.get_mut("metadata") {
+        Some(Value::Object(existing)) => {
+            for (k, v) in lifted {
+                existing.insert(k, v);
+            }
+        }
+        _ => {
+            root.insert("metadata".to_string(), Value::Object(lifted));
+        }
+    }
 }
 
 fn normalize_scope(value: &mut serde_json::Value) {
@@ -287,6 +319,32 @@ do:
         let json = to_json(&def).unwrap();
         let from_json = from_json(&json).unwrap();
         assert_eq!(from_json.document.name, "wf");
+    }
+
+    #[test]
+    fn document_metadata_is_preserved_as_root_metadata() {
+        let def = from_yaml(
+            r#"
+document:
+  dsl: '1.0.3'
+  namespace: ns
+  name: wf
+  version: '0.1.0'
+  metadata:
+    enabled: false
+    http: { path: /x, method: get }
+metadata:
+  owner: team-a
+  enabled: true
+do:
+  - a: { set: { x: 1 } }
+"#,
+        )
+        .unwrap();
+        let metadata = def.metadata.expect("metadata kept");
+        assert_eq!(metadata["enabled"], serde_json::json!(false));
+        assert_eq!(metadata["http"]["path"], "/x");
+        assert_eq!(metadata["owner"], "team-a");
     }
 
     #[test]

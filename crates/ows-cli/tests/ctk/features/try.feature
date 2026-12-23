@@ -11,7 +11,7 @@ Feature: Try Task
     Given a workflow with definition:
     """yaml
     document:
-      dsl: '1.0.3'
+      dsl: '1.1.0'
       namespace: default
       name: try-catch-404
       version: '1.0.0'
@@ -27,7 +27,7 @@ Feature: Try Task
           catch:
             errors:
               with:
-                type: https://open-workflow-specification.org/dsl/errors/types/communication
+                type: https://open-workflow-specification.org/spec/1.0.0/errors/communication
                 status: 404
             as: err
             do:
@@ -55,7 +55,7 @@ Feature: Try Task
     Given a workflow with definition:
     """yaml
     document:
-      dsl: '1.0.3'
+      dsl: '1.1.0'
       namespace: default
       name: try-catch-503
       version: '1.0.0'
@@ -71,7 +71,7 @@ Feature: Try Task
           catch:
             errors:
               with:
-                type: https://open-workflow-specification.org/dsl/errors/types/communication
+                type: https://open-workflow-specification.org/spec/1.0.0/errors/communication
                 status: 503
             as: err
             do:

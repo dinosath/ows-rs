@@ -44,7 +44,7 @@ fn tostring_of_complex_values() {
 
 #[test]
 fn empty_function_produces_no_output() {
-    // empty in a stream; eval_single takes last which is null when empty.
+    // No output at all evaluates to null.
     let e = parse("empty").unwrap();
     assert_eq!(
         eval_single(&e, &json!(null), &Env::new(Default::default())).unwrap(),

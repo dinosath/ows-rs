@@ -214,4 +214,25 @@ mod tests {
             json!([3, 2, 1])
         );
     }
+
+    /// The engine the runtime uses follows the same rule in every form an expression takes.
+    #[test]
+    fn the_engine_collects_several_outputs() {
+        use ows_core::ExpressionEngine as _;
+        let engine = JqEngine::new();
+        let input = json!({"n": [1, 2]});
+        let vars = serde_json::Map::new();
+        for source in ["${ .n[] }", ".n[]"] {
+            let compiled = engine.compile(source).unwrap();
+            let value = engine.evaluate(&compiled, &input, &vars).unwrap();
+            assert_eq!(value, json!([1, 2]), "{source}");
+        }
+        for (source, expected) in [
+            ("${ .n[] }", json!([1, 2])),
+            ("got ${ .n[] }", json!("got [1,2]")),
+        ] {
+            let value = engine.evaluate_interpolation(source, &input, &vars);
+            assert_eq!(value.unwrap(), expected, "{source}");
+        }
+    }
 }

@@ -30,7 +30,7 @@ fn negate_non_number_errors() {
 
 #[test]
 fn stream_expressions() {
-    assert_eq!(evalv("(1, 2) | . * 10", json!(null)), json!(20));
+    assert_eq!(evalv("(1, 2) | . * 10", json!(null)), json!([10, 20]));
 }
 
 #[test]
@@ -91,4 +91,19 @@ fn mul_string_by_number() {
 #[test]
 fn field_access_on_array() {
     assert_eq!(evalv(".name", json!([{"name":"a"}])), json!(["a"]));
+}
+
+#[test]
+fn a_stream_maps_to_one_value() {
+    // One value is itself, even when it is null or already an array.
+    assert_eq!(evalv(".[]", json!([null])), json!(null));
+    assert_eq!(evalv(".[]", json!([[1, 2]])), json!([1, 2]));
+    // Several are an array, in order, and none is null.
+    assert_eq!(evalv(".[]", json!([1, 2, 3])), json!([1, 2, 3]));
+    assert_eq!(evalv(".[]", json!([])), json!(null));
+}
+
+#[test]
+fn an_error_after_a_value_fails_the_expression() {
+    assert!(evalf("1, error(\"boom\")", json!(null)).is_err());
 }

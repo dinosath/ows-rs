@@ -388,7 +388,7 @@ async fn run_scenario(
                         Err(e) => e.to_problem_json(),
                         Ok(_) => Value::Null,
                     };
-                    if !values_equal(&actual, &expected) {
+                    if !error_matches(&actual, &expected) {
                         failures.push(format!("error mismatch: expected {expected}, got {actual}"));
                     }
                 }
@@ -564,6 +564,18 @@ pub fn get_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     Some(current)
 }
 
+/// Whether a fault carries everything a scenario expects of it. A scenario lists the fields the
+/// specification fixes; the error may say more, such as a `detail` worded by the runtime.
+fn error_matches(actual: &Value, expected: &Value) -> bool {
+    expected.as_object().is_some_and(|fields| {
+        fields.iter().all(|(key, value)| {
+            actual
+                .get(key)
+                .is_some_and(|found| values_equal(found, value))
+        })
+    })
+}
+
 /// Structural value equality (numbers compared numerically).
 pub fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
@@ -577,5 +589,29 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
             x.len() == y.len() && x.iter().zip(y).all(|(xv, yv)| values_equal(xv, yv))
         }
         _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_fault_must_carry_what_the_scenario_lists() {
+        let actual = json!({"type": "a/expression", "status": 400, "detail": "boom"});
+        assert!(error_matches(
+            &actual,
+            &json!({"status": 400, "type": "a/expression"})
+        ));
+        assert!(!error_matches(
+            &actual,
+            &json!({"status": 500, "type": "a/expression"})
+        ));
+        assert!(!error_matches(
+            &actual,
+            &json!({"status": 400, "instance": "/do/0/x"})
+        ));
+        assert!(!error_matches(&actual, &Value::Null));
     }
 }

@@ -219,7 +219,7 @@ fn type_filters() {
 
 #[test]
 fn pipe_and_iteration() {
-    assert_eq!(evalv(".[] | . * 2", json!([1, 2, 3])), json!(6)); // last output
+    assert_eq!(evalv(".[] | . * 2", json!([1, 2, 3])), json!([2, 4, 6]));
     assert_eq!(evalv("[.[]] | length", json!([1, 2])), json!(2));
 }
 

@@ -6,10 +6,13 @@ runs in offline CI (previously it was skipped without an external checkout).
 
 - Source: https://github.com/open-workflow-specification/specification
 - Path: `ctk/features`
-- Revision: `2dd2c84170d5f3e05d58e913e9ca298dcf8d543a` (2026-08-13)
+- Revision: `65df6bbc0ce656ab843fa7146f9705ac81f28016` (2026-11-24)
 - License: Apache-2.0
 
 The runner (`ows-cli/src/conformance.rs`) executes them;
 `crates/ows-cli/tests/conformance.rs` asserts the deterministic
 (non-network) scenarios pass. Set `CTK_DIR` or `OWS_SPEC_REPO` to test against a
 different revision.
+
+CI runs this copy, so a change upstream arrives only when the files here are updated:
+copy `ctk/features` from the new revision and record it above.

@@ -15,12 +15,16 @@ pub mod ast;
 pub mod engine;
 pub mod error;
 pub mod eval;
+#[cfg(all(feature = "js", not(target_family = "wasm")))]
+pub mod js;
 pub mod lexer;
 pub mod parser;
 
 pub use engine::JqEngine;
 pub use error::ExpressionError;
 pub use eval::{eval, eval_single, Env};
+#[cfg(all(feature = "js", not(target_family = "wasm")))]
+pub use js::JsEngine;
 pub use parser::parse;
 
 #[cfg(test)]

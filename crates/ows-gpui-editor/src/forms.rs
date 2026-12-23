@@ -45,11 +45,12 @@ fn read_field(kind: FieldKind, raw: String) -> Option<Value> {
                 .map(|line| Value::String(line.to_owned()))
                 .collect(),
         ),
+        FieldKind::Optional { .. } if raw.trim().is_empty() => Value::Null,
+        FieldKind::Optional { json: false, .. } => Value::String(raw),
+        FieldKind::Optional { .. } if raw.trim_start().starts_with("${") => Value::String(raw),
+        FieldKind::Optional { .. } => serde_json::from_str(&raw).ok()?,
         FieldKind::Json if raw.trim().is_empty() => Value::Object(serde_json::Map::new()),
-        FieldKind::Json | FieldKind::Pairs if raw.trim_start().starts_with("${") => {
-            Value::String(raw)
-        }
-        FieldKind::Pairs => read_lines(&raw, false),
+        FieldKind::Json if raw.trim_start().starts_with("${") => Value::String(raw),
         FieldKind::Extra(_) => read_lines(&raw, true),
         FieldKind::Json => serde_json::from_str(&raw).ok()?,
     })
@@ -74,6 +75,22 @@ pub(crate) fn read_lines(raw: &str, typed: bool) -> Value {
         fields.insert(key.to_owned(), value);
     }
     Value::Object(fields)
+}
+
+/// Removes what `pointer` names, then each object that leaves empty, as far as the first
+/// `keep` steps of the pointer.
+pub(crate) fn take_out(root: &mut Value, pointer: &str, keep: usize) {
+    let Some((parent, key)) = pointer.rsplit_once('/') else {
+        return;
+    };
+    let key = key.replace("~1", "/").replace("~0", "~");
+    let Some(object) = root.pointer_mut(parent).and_then(Value::as_object_mut) else {
+        return;
+    };
+    object.remove(&key);
+    if object.is_empty() && parent.matches('/').count() > keep {
+        take_out(root, parent, keep);
+    }
 }
 
 /// Sets the value at `pointer`, adding the objects and the key on the way when they are missing.
@@ -170,6 +187,44 @@ impl WorkflowEditor {
         }
     }
 
+    /// Writes what a field holds, taking an emptied optional setting out of the task.
+    fn apply_field(
+        &mut self,
+        target: &FormTarget,
+        pointer: &str,
+        kind: FieldKind,
+        value: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let FieldKind::Optional { keep, .. } = kind else {
+            return self.apply_form_value(target, pointer, value, window, cx);
+        };
+        if !value.is_null() {
+            return self.apply_form_value(target, pointer, value, window, cx);
+        }
+        let FormTarget::Task(name) = target else {
+            return;
+        };
+        let before = self.document();
+        let mut doc = before.clone();
+        let Some(index) = doc["do"].as_array().and_then(|tasks| {
+            tasks
+                .iter()
+                .position(|task| task_name(task).as_deref() == Some(name.as_str()))
+        }) else {
+            return;
+        };
+        let Some(mut definition) = task_definition(&doc["do"][index]) else {
+            return;
+        };
+        take_out(&mut definition, pointer, keep);
+        replace_task_definition(&mut doc, index, name, definition);
+        if doc != before {
+            self.commit(&doc, window, cx);
+        }
+    }
+
     /// A single-line input for a scalar field. It is made once and kept, so typing keeps its place.
     pub(crate) fn form_input(
         &mut self,
@@ -203,7 +258,7 @@ impl WorkflowEditor {
                 let Some(value) = read_field(kind, raw) else {
                     return;
                 };
-                this.apply_form_value(&target_owned, &pointer_owned, value, window, cx);
+                this.apply_field(&target_owned, &pointer_owned, kind, value, window, cx);
             },
         );
         self.form_inputs.insert(key, (entity.clone(), subscription));
@@ -240,7 +295,7 @@ impl WorkflowEditor {
                         if let FieldKind::Extra(kept) = kind {
                             this.keep_fields(&target_owned, &pointer_owned, kept, &mut value);
                         }
-                        this.apply_form_value(&target_owned, &pointer_owned, value, window, cx)
+                        this.apply_field(&target_owned, &pointer_owned, kind, value, window, cx)
                     }
                     // Redraw, so the panel can say the text is not saved yet.
                     None => cx.notify(),
@@ -330,7 +385,9 @@ impl WorkflowEditor {
                         })),
                 );
                 section = section.child(heading);
-                if fields.is_empty() {
+                let drawn =
+                    |key: &String| !self.drawn_elsewhere.contains(&child_pointer(pointer, key));
+                if !fields.keys().any(drawn) {
                     section = section.child(
                         div()
                             .text_sm()
@@ -340,6 +397,9 @@ impl WorkflowEditor {
                 }
                 for (child_key, child) in fields.iter() {
                     let child_path = child_pointer(pointer, child_key);
+                    if self.drawn_elsewhere.contains(&child_path) {
+                        continue;
+                    }
                     let child_form =
                         self.value_form(target, &child_path, child_key, child, window, cx);
                     let mut without = fields.clone();
@@ -708,6 +768,23 @@ mod tests {
     }
 
     #[test]
+    fn an_emptied_setting_is_taken_out_with_what_it_leaves_empty() {
+        let mut task = json!({"run": {"container": {"image": "a", "lifetime": {"after": "PT1S"}}}});
+        take_out(&mut task, "/run/container/lifetime/after", 1);
+        assert_eq!(task, json!({"run": {"container": {"image": "a"}}}));
+        // The object the settings hang from stays, empty or not.
+        let mut task = json!({"try": [], "catch": {"then": "end"}});
+        take_out(&mut task, "/catch/then", 1);
+        assert_eq!(task, json!({"try": [], "catch": {}}));
+        let optional = FieldKind::Optional {
+            keep: 1,
+            json: false,
+        };
+        assert_eq!(read_field(optional, "  ".into()), Some(Value::Null));
+        assert_eq!(read_field(optional, "end".into()), Some(json!("end")));
+    }
+
+    #[test]
     fn typed_text_becomes_the_value_its_field_holds() {
         let read = |kind, raw: &str| read_field(kind, raw.to_owned());
         assert_eq!(read(FieldKind::Loose, "3"), Some(json!(3)));
@@ -716,10 +793,6 @@ mod tests {
             Some(json!("${ .count }"))
         );
         assert_eq!(read(FieldKind::Lines, "a\n\nb"), Some(json!(["a", "b"])));
-        assert_eq!(
-            read(FieldKind::Pairs, "Accept: text/html\nX-Id: 1\nhalf"),
-            Some(json!({"Accept": "text/html", "X-Id": "1"}))
-        );
         assert_eq!(read(FieldKind::Json, "${ . }"), Some(json!("${ . }")));
         assert_eq!(read(FieldKind::Json, "{\"id\": 1}"), Some(json!({"id": 1})));
         // Half-typed JSON is not saved over what was there.

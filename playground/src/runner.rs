@@ -1,14 +1,23 @@
-//! The playground's workflow runner: validation, and a small interpreter that runs a definition
-//! in the process (desktop) or in the page (web). Calls to HTTP endpoints go through the
-//! platform's own client.
+//! The playground's workflow runner. Workflows are run by the ows-rs runtime, in the process on
+//! the desktop and in the page on the web, with the n8n core nodes, JavaScript and `echo` added.
 
 use crate::examples::WORKFLOW_EXAMPLES;
-use crate::protocols::{call_a2a, call_mcp};
-use futures_util::future::LocalBoxFuture;
 use http::Method;
+use ows::Runtime;
+use ows::catalog::HttpCatalogResolver;
+use ows::observer::{TaskObserver, TaskStart};
+use ows::service::{FunctionInvoker, FunctionRequest};
+use ows_core::{
+    EventConsumer, EventMessage, EventPublisher, EventSubscription, ProcessResult, ProcessRunner,
+    RuntimePolicy, WorkflowError,
+};
 use ows_gpui_editor::{ValidationState, WorkflowExecutionStep};
 use ows_nodes::{Host, Session};
+use send_wrapper::SendWrapper;
 use serde_json::{Map, Value, json};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 pub(crate) fn validate_ows(source: &str) -> ValidationState {
     match ows_dsl::Workflow::from_json(source) {
@@ -63,469 +72,374 @@ pub(crate) fn elapsed_ms(started_at: f64) -> i64 {
 }
 
 /// What a run can reach besides its own data.
-#[derive(Clone, Copy)]
-pub(crate) struct Services<'a> {
+#[derive(Clone)]
+pub(crate) struct Services {
     /// Files, data tables and other state that outlasts a run.
-    pub session: &'a Session,
-    pub host: &'a dyn Host,
-    /// How many sub-workflows deep the run is.
-    pub depth: u8,
+    pub session: Rc<Session>,
+    pub host: Rc<dyn Host>,
 }
 
-pub(crate) async fn run_client_workflow(
-    source: &str,
-    input: Value,
-    services: Services<'_>,
-) -> Result<(Value, Vec<WorkflowExecutionStep>), String> {
-    let workflow: Value = serde_json::from_str(source).map_err(|error| error.to_string())?;
-    let tasks = workflow["do"]
-        .as_array()
-        .ok_or_else(|| "Workflow must contain a top-level `do` array".to_string())?;
-    let mut current = input;
-    let mut variables = Map::new();
-    let mut events = Vec::new();
-    let mut steps = Vec::new();
-    execute_tasks(
-        services,
-        tasks,
-        &mut current,
-        &mut variables,
-        &mut events,
-        &mut steps,
-    )
-    .await?;
-    Ok((current, steps))
+/// How a run ended, and what each of its tasks did.
+pub(crate) struct Outcome {
+    pub result: Result<Value, String>,
+    pub steps: Vec<WorkflowExecutionStep>,
 }
 
-fn execute_tasks<'a>(
-    services: Services<'a>,
-    tasks: &'a [Value],
-    current: &'a mut Value,
-    variables: &'a mut Map<String, Value>,
-    events: &'a mut Vec<Value>,
-    steps: &'a mut Vec<WorkflowExecutionStep>,
-) -> LocalBoxFuture<'a, Result<(), String>> {
-    Box::pin(async move {
-        let mut index = 0;
-        let mut task_count = 0;
-        while index < tasks.len() {
-            task_count += 1;
-            if task_count > 10_000 {
-                return Err("Workflow exceeded the 10,000 task safety limit".to_string());
-            }
-            let task = &tasks[index];
-            let (name, kind, body) = task_parts(task)?;
-            let step_index = steps.len();
-            let started = now_ms();
-            let input = current.clone();
-            let input_json = serde_json::to_string_pretty(&input).ok();
-            let mut task_variables = variables.clone();
-            task_variables.insert("input".into(), input.clone());
-            let mut switch_target = None;
-            let mut output = match kind.as_str() {
-                "set" => resolve_value(&body["set"], &input, &task_variables)?,
-                "do" => {
-                    let nested = body["do"]
-                        .as_array()
-                        .ok_or_else(|| format!("{name}: `do` must be an array"))?;
-                    let mut nested_output = input.clone();
-                    execute_tasks(
-                        services,
-                        nested,
-                        &mut nested_output,
-                        variables,
-                        events,
-                        steps,
-                    )
-                    .await?;
-                    nested_output
-                }
-                "for" => {
-                    let config = &body["for"];
-                    let expression = config["in"]
-                        .as_str()
-                        .ok_or_else(|| format!("{name}: `for.in` must be an expression"))?;
-                    let collection = evaluate_expression(expression, &input, &task_variables)?;
-                    let items = collection
-                        .as_array()
-                        .cloned()
-                        .ok_or_else(|| format!("{name}: `for.in` must evaluate to an array"))?;
-                    let each = config["each"].as_str().unwrap_or("item").to_string();
-                    let at = config["at"].as_str().unwrap_or("index").to_string();
-                    let nested = body["do"]
-                        .as_array()
-                        .ok_or_else(|| format!("{name}: `for.do` must be an array"))?;
-                    let mut loop_output = input.clone();
-                    for (iteration, item) in items.into_iter().enumerate() {
-                        variables.insert(each.clone(), item);
-                        variables.insert(at.clone(), json!(iteration));
-                        execute_tasks(services, nested, &mut loop_output, variables, events, steps)
-                            .await?;
-                    }
-                    variables.remove(&each);
-                    variables.remove(&at);
-                    loop_output
-                }
-                "fork" => {
-                    let branches = body["fork"]["branches"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default();
-                    let mut results = Vec::new();
-                    for branch in branches {
-                        let mut branch_output = input.clone();
-                        let mut branch_vars = task_variables.clone();
-                        execute_tasks(
-                            services,
-                            std::slice::from_ref(&branch),
-                            &mut branch_output,
-                            &mut branch_vars,
-                            events,
-                            steps,
-                        )
-                        .await?;
-                        results.push(branch_output);
-                    }
-                    Value::Array(results)
-                }
-                "switch" => {
-                    let cases = body["switch"]
-                        .as_array()
-                        .ok_or_else(|| format!("{name}: `switch` must be an array"))?;
-                    let mut target = None;
-                    for case in cases {
-                        let Some((_, config)) =
-                            case.as_object().and_then(|object| object.iter().next())
-                        else {
-                            continue;
-                        };
-                        let matches = match config.get("when").and_then(Value::as_str) {
-                            Some(expression) => {
-                                truthy(&evaluate_expression(expression, &input, &task_variables)?)
-                            }
-                            None => true,
-                        };
-                        if matches {
-                            target = config
-                                .get("then")
-                                .and_then(Value::as_str)
-                                .map(str::to_string);
-                            break;
-                        }
-                    }
-                    // `continue` falls through to the next task, as it does for a flow directive.
-                    match target.as_deref() {
-                        Some("continue") | None => {}
-                        Some("end") => switch_target = Some("end".to_string()),
-                        Some(_) => switch_target = target,
-                    }
-                    input.clone()
-                }
-                "call" => {
-                    let target = body["call"].as_str().unwrap_or_default();
-                    let result = match target {
-                        "http" => call_http(&body["with"], &input, &task_variables).await,
-                        "mcp" => match resolve_value(&body["with"], &input, &task_variables) {
-                            Ok(with) => call_mcp(&with).await,
-                            Err(error) => Err(error),
-                        },
-                        "a2a" => match resolve_value(&body["with"], &input, &task_variables) {
-                            Ok(with) => call_a2a(&with).await,
-                            Err(error) => Err(error),
-                        },
-                        function if function.starts_with("core.") => {
-                            match resolve_parameters(&body["with"], &input, &task_variables) {
-                                Ok(with) => {
-                                    ows_nodes::run(
-                                        function,
-                                        &with,
-                                        &input,
-                                        services.session,
-                                        services.host,
-                                    )
-                                    .await
-                                }
-                                Err(error) => Err(error),
-                            }
-                        }
-                        other => Err(format!(
-                            "`{other}` is an n8n node that needs the n8n backend; the playground runs the core nodes, HTTP, MCP and agent calls, and the OWS tasks"
-                        )),
-                    };
-                    result.map_err(|error| format!("{name}: {error}"))?
-                }
-                "emit" => {
-                    let event = resolve_value(&body["emit"]["event"], &input, &task_variables)?;
-                    let event = event.get("with").cloned().unwrap_or(event);
-                    events.push(event.clone());
-                    event
-                }
-                "listen" => {
-                    if let Some(event) = events.pop() {
-                        event
-                            .get(body["listen"]["read"].as_str().unwrap_or("data"))
-                            .cloned()
-                            .unwrap_or(event)
-                    } else {
-                        Value::Null
-                    }
-                }
-                "raise" => {
-                    let error = &body["raise"]["error"];
-                    return Err(format!(
-                        "{name}: {}",
-                        error["title"]
-                            .as_str()
-                            .or_else(|| error["detail"].as_str())
-                            .unwrap_or("workflow raised an error")
-                    ));
-                }
-                "run" => {
-                    let run = &body["run"];
-                    let result = if run.get("script").is_some() {
-                        run_script(&run["script"], &input, &task_variables).await
-                    } else if run.get("workflow").is_some() {
-                        run_sub_workflow(services, &run["workflow"], &input, &task_variables, steps)
-                            .await
-                    } else if run.get("shell").is_some() {
-                        run_shell(services, run, &input, &task_variables).await
-                    } else {
-                        Err(
-                            "the playground runs `script`, `shell` and `workflow` processes"
-                                .to_owned(),
-                        )
-                    };
-                    result.map_err(|error| format!("{name}: {error}"))?
-                }
-                "wait" => {
-                    let wait = &body["wait"];
-                    // `wait` takes an ISO 8601 string, `{ "duration": "PT1S" }`, or duration parts.
-                    let text = match wait {
-                        Value::String(text) => Some(text.as_str()),
-                        _ => wait["duration"].as_str(),
-                    };
-                    let duration = match text {
-                        Some(text) => parse_duration(text).ok_or_else(|| {
-                            format!("{name}: `{text}` is not an ISO 8601 duration")
-                        })?,
-                        None => duration_from_parts(wait)
-                            .ok_or_else(|| format!("{name}: wait needs a duration"))?,
-                    };
-                    futures_timer::Delay::new(duration).await;
-                    input.clone()
-                }
-                "try" => {
-                    let config = &body["try"];
-                    let nested = config
-                        .as_array()
-                        .or_else(|| config["do"].as_array())
-                        .ok_or_else(|| format!("{name}: `try` must contain a task array"))?;
-                    let mut try_output = input.clone();
-                    match execute_tasks(services, nested, &mut try_output, variables, events, steps)
-                        .await
-                    {
-                        Ok(()) => try_output,
-                        Err(error) if body.get("catch").is_some() => {
-                            let _ = error;
-                            input.clone()
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                other => return Err(format!("{name}: unsupported task type `{other}`")),
-            };
+/// Collects the steps of a run in the order their tasks started.
+#[derive(Default)]
+struct Trace {
+    steps: Mutex<Vec<(u64, f64, WorkflowExecutionStep)>>,
+    /// The first task to fail, which is the one the others failed with.
+    failed: Mutex<Option<String>>,
+}
 
-            if let Some(expression) = body["output"]["as"].as_str() {
-                task_variables.insert("input".into(), input.clone());
-                task_variables.insert("output".into(), output.clone());
-                output = evaluate_expression(expression, &input, &task_variables)?;
-            }
-            *current = output.clone();
-            let step = make_step(
-                name.clone(),
-                "succeeded",
-                started,
-                input_json,
-                Some(&output),
-            );
-            if kind == "do" {
-                // A `do` scope starts before its child tasks. Insert its completed
-                // snapshot ahead of the child logs so the log list follows the
-                // workflow's execution hierarchy and source order.
-                steps.insert(step_index, step);
-            } else {
-                steps.push(step);
-            }
+impl TaskObserver for Trace {
+    fn task_started(&self, task: TaskStart<'_>) {
+        let step = WorkflowExecutionStep {
+            name: task.name.to_owned(),
+            status: "running".to_owned(),
+            duration_ms: None,
+            input_json: serde_json::to_string_pretty(task.input).ok(),
+            output_json: None,
+        };
+        self.steps.lock().unwrap().push((task.id, now_ms(), step));
+    }
 
-            if switch_target.as_deref() == Some("end") {
-                break;
+    fn task_finished(&self, id: u64, output: Result<&Value, &WorkflowError>) {
+        let mut steps = self.steps.lock().unwrap();
+        let Some((_, started, step)) = steps.iter_mut().find(|(step, ..)| *step == id) else {
+            return;
+        };
+        step.duration_ms = Some(elapsed_ms(*started));
+        match output {
+            Ok(output) => {
+                step.status = "succeeded".to_owned();
+                step.output_json = serde_json::to_string_pretty(output).ok();
             }
-            if let Some(target) = switch_target {
-                index = task_index(tasks, &target)
-                    .ok_or_else(|| format!("{name}: switch target `{target}` was not found"))?;
-                continue;
+            Err(_) => {
+                step.status = "failed".to_owned();
+                self.failed
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(|| step.name.clone());
             }
+        }
+    }
+}
 
-            if let Some(target) = body.get("then").and_then(Value::as_str) {
-                if target == "end" {
-                    break;
+impl Trace {
+    fn take(&self) -> Vec<WorkflowExecutionStep> {
+        std::mem::take(&mut *self.steps.lock().unwrap())
+            .into_iter()
+            .map(|(_, started, mut step)| {
+                // A task cancelled with the run never said how it ended.
+                if step.status == "running" {
+                    step.status = "failed".to_owned();
+                    step.duration_ms = Some(elapsed_ms(started));
                 }
-                if target != "continue" {
-                    index = task_index(tasks, target)
-                        .ok_or_else(|| format!("{name}: flow target `{target}` was not found"))?;
-                    continue;
-                }
-            }
-            index += 1;
+                step
+            })
+            .collect()
+    }
+}
+
+/// The events of one run. Nothing outside the page sends any, so `listen` hears what the
+/// workflow has emitted so far and then stops.
+#[derive(Default)]
+struct PageEvents(Mutex<Vec<EventMessage>>);
+
+#[async_trait::async_trait]
+impl EventPublisher for PageEvents {
+    async fn publish(&self, event: &EventMessage) -> Result<(), WorkflowError> {
+        // The runtime's own progress reports are not the workflow's events.
+        if !event.type_.starts_with("io.serverlessworkflow.") {
+            self.0.lock().unwrap().push(event.clone());
         }
         Ok(())
-    })
+    }
 }
 
-async fn run_script(
-    script: &Value,
-    input: &Value,
-    variables: &Map<String, Value>,
-) -> Result<Value, String> {
-    let language = script["language"]
-        .as_str()
-        .unwrap_or("js")
-        .to_ascii_lowercase();
-    if !matches!(language.as_str(), "js" | "javascript") {
-        return Err(format!("the playground runs JavaScript, not `{language}`"));
+struct Heard(Mutex<VecDeque<EventMessage>>);
+
+#[async_trait::async_trait]
+impl EventSubscription for Heard {
+    async fn recv(&self) -> Option<EventMessage> {
+        self.0.lock().unwrap().pop_front()
     }
-    let code = script["code"]
-        .as_str()
-        .ok_or("the script needs its `code` in the workflow")?;
-    let arguments = resolve_value(&script["arguments"], input, variables)?;
-    let environment = resolve_value(&script["environment"], input, variables)?;
-    ows_nodes::run_code(code, input, &arguments, &environment).await
 }
 
-/// Runs another workflow. The playground knows the workflows of its Examples menu.
-async fn run_sub_workflow(
-    services: Services<'_>,
-    reference: &Value,
-    input: &Value,
-    variables: &Map<String, Value>,
-    steps: &mut Vec<WorkflowExecutionStep>,
-) -> Result<Value, String> {
-    if services.depth >= 8 {
-        return Err("sub-workflows are nested too deeply".to_owned());
-    }
-    let wanted = |key: &str| reference[key].as_str().unwrap_or_default();
-    let (namespace, name, version) = (wanted("namespace"), wanted("name"), wanted("version"));
-    let mut available = Vec::new();
-    let mut found = None;
-    for (_, _, source) in WORKFLOW_EXAMPLES {
-        let (definition, _) = normalize_import(source)?;
-        let workflow: Value =
-            serde_json::from_str(&definition).map_err(|error| error.to_string())?;
-        let document = &workflow["document"];
-        let is = |key: &str, value: &str| document[key].as_str() == Some(value);
-        if is("namespace", namespace)
-            && is("name", name)
-            && (is("version", version) || version == "latest")
-        {
-            found = Some(workflow);
-            break;
-        }
-        available.push(format!(
-            "{}/{}:{}",
-            document["namespace"].as_str().unwrap_or_default(),
-            document["name"].as_str().unwrap_or_default(),
-            document["version"].as_str().unwrap_or_default()
-        ));
-    }
-    let workflow = found.ok_or_else(|| {
-        format!(
-            "there is no workflow `{namespace}/{name}:{version}`; the playground has {}",
-            available.join(", ")
-        )
-    })?;
-    let mut current = match reference.get("input") {
-        Some(written) => resolve_value(written, input, variables)?,
-        None => input.clone(),
-    };
-    let tasks = workflow["do"]
-        .as_array()
-        .ok_or("the sub-workflow has no `do` list")?;
-    let nested = Services {
-        depth: services.depth + 1,
-        ..services
-    };
-    execute_tasks(
-        nested,
-        tasks,
-        &mut current,
-        &mut Map::new(),
-        &mut Vec::new(),
-        steps,
-    )
-    .await?;
-    Ok(current)
-}
-
-/// Runs a shell process. `echo` always works; other commands run on the desktop once allowed.
-async fn run_shell(
-    services: Services<'_>,
-    run: &Value,
-    input: &Value,
-    variables: &Map<String, Value>,
-) -> Result<Value, String> {
-    let shell = resolve_value(&run["shell"], input, variables)?;
-    let command = shell["command"].as_str().unwrap_or_default();
-    let text = |value: &Value| {
-        value
-            .as_str()
-            .map_or_else(|| value.to_string(), str::to_owned)
-    };
-    let arguments: Vec<String> = match &shell["arguments"] {
-        Value::Array(values) => values.iter().map(text).collect(),
-        Value::Object(fields) => fields
+#[async_trait::async_trait]
+impl EventConsumer for PageEvents {
+    async fn subscribe(
+        &self,
+        filter: Box<dyn for<'a> Fn(&'a EventMessage) -> bool + Send + Sync>,
+    ) -> Result<Arc<dyn EventSubscription>, WorkflowError> {
+        let heard = self.0.lock().unwrap();
+        let matching = heard
             .iter()
-            .flat_map(|(key, value)| [key.clone(), text(value)])
-            .collect(),
-        _ => Vec::new(),
-    };
-    let mode = run["return"].as_str().unwrap_or("stdout");
-    let (code, stdout, stderr) = if command == "echo" {
-        (0, arguments.join(" "), String::new())
-    } else {
-        run_program(services, command, &arguments).await?
-    };
-    match mode {
-        "none" => Ok(Value::Null),
-        "code" => Ok(json!(code)),
-        "all" => Ok(json!({ "code": code, "stdout": stdout, "stderr": stderr })),
-        _ if code != 0 => Err(format!(
-            "`{command}` ended with code {code}: {}",
-            stderr.trim()
-        )),
-        "stderr" => Ok(Value::String(stderr)),
-        _ => Ok(Value::String(stdout)),
+            .filter(|event| filter(event))
+            .cloned()
+            .collect();
+        Ok(Arc::new(Heard(Mutex::new(matching))))
+    }
+}
+
+/// One `core.<name>` function.
+struct CoreNode {
+    name: String,
+    // The runtime runs on the thread the services were made on.
+    services: SendWrapper<Services>,
+}
+
+#[async_trait::async_trait]
+impl FunctionInvoker for CoreNode {
+    fn evaluates_own_arguments(&self) -> bool {
+        true
+    }
+
+    async fn invoke(&self, request: FunctionRequest<'_>) -> Result<Value, WorkflowError> {
+        SendWrapper::new(async move {
+            let input = &request.context.input;
+            let variables = request.context.as_variable_map();
+            let with = Value::Object(request.args.into_iter().collect());
+            let with = resolve_parameters(&with, input, &variables)?;
+            ows_nodes::run(
+                &self.name,
+                &with,
+                input,
+                &self.services.session,
+                self.services.host.as_ref(),
+            )
+            .await
+        })
+        .await
+        .map_err(ows::error::runtime_error)
+    }
+}
+
+/// What `run` tasks can do here: JavaScript, `echo`, and on the desktop other programs once the
+/// person running the playground has allowed them.
+struct PageProcesses(SendWrapper<Rc<Session>>);
+
+#[async_trait::async_trait]
+impl ProcessRunner for PageProcesses {
+    async fn evaluate_script(
+        &self,
+        language: &str,
+        code: &str,
+        arguments: &[String],
+        environment: &HashMap<String, String>,
+        input: &Value,
+    ) -> Result<Option<Value>, WorkflowError> {
+        if !matches!(language.to_ascii_lowercase().as_str(), "js" | "javascript") {
+            return Err(ows::error::runtime_error(format!(
+                "the playground runs JavaScript, not `{language}`"
+            )));
+        }
+        let arguments = json!(arguments);
+        let environment = json!(environment);
+        SendWrapper::new(ows_nodes::run_code(code, input, &arguments, &environment))
+            .await
+            .map(Some)
+            .map_err(ows::error::runtime_error)
+    }
+
+    async fn run_script(
+        &self,
+        language: &str,
+        _code: &str,
+        _args: &[String],
+        _env: &HashMap<String, String>,
+        _stdin: Option<String>,
+    ) -> Result<ProcessResult, WorkflowError> {
+        Err(ows::error::runtime_error(format!(
+            "the playground runs JavaScript, not `{language}`"
+        )))
+    }
+
+    async fn run_shell(
+        &self,
+        command: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+        stdin: Option<String>,
+    ) -> Result<ProcessResult, WorkflowError> {
+        if command == "echo" {
+            return Ok(ProcessResult {
+                code: Some(0),
+                stdout: Some(format!("{}\n", args.join(" "))),
+                stderr: Some(String::new()),
+            });
+        }
+        if !env.is_empty() || stdin.is_some() {
+            return Err(ows::error::runtime_error(
+                "the playground cannot give a program input or environment variables",
+            ));
+        }
+        SendWrapper::new(run_program(&self.0, command, args))
+            .await
+            .map_err(ows::error::runtime_error)
+    }
+
+    async fn run_container(
+        &self,
+        _image: &str,
+        _args: &[String],
+        _env: &HashMap<String, String>,
+        _stdin: Option<String>,
+    ) -> Result<ProcessResult, WorkflowError> {
+        Err(ows::error::runtime_error(
+            "the playground does not run containers",
+        ))
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
 async fn run_program(
-    services: Services<'_>,
+    session: &Session,
     command: &str,
     arguments: &[String],
-) -> Result<(i32, String, String), String> {
-    let output = ows_nodes::run_command(command, arguments, services.session).await?;
-    Ok((output.code, output.stdout, output.stderr))
+) -> Result<ProcessResult, String> {
+    let output = ows_nodes::run_command(command, arguments, session).await?;
+    Ok(ProcessResult {
+        code: Some(output.code),
+        stdout: Some(output.stdout),
+        stderr: Some(output.stderr),
+    })
 }
 
 #[cfg(target_family = "wasm")]
 async fn run_program(
-    _services: Services<'_>,
+    _session: &Session,
     command: &str,
     _arguments: &[String],
-) -> Result<(i32, String, String), String> {
+) -> Result<ProcessResult, String> {
     Err(format!(
         "a web page can only `echo`; run `{command}` in the desktop playground"
     ))
+}
+
+fn policy() -> RuntimePolicy {
+    RuntimePolicy {
+        allow_network: true,
+        allow_scripts: true,
+        // An imported workflow must not read the files of the person trying it.
+        allow_file_access: false,
+        ..RuntimePolicy::default()
+    }
+}
+
+/// The `core.<name>` functions a definition calls.
+fn core_calls(value: &Value, names: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                match value.as_str() {
+                    Some(name) if key == "call" && name.starts_with("core.") => {
+                        names.insert(name.to_owned());
+                    }
+                    _ => core_calls(value, names),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| core_calls(item, names)),
+        _ => {}
+    }
+}
+
+/// Says what went wrong, naming the task.
+fn describe(error: &WorkflowError, task: Option<String>) -> String {
+    let problem = &error.problem;
+    let mut message = problem
+        .detail
+        .clone()
+        .filter(|detail| !detail.is_empty())
+        .unwrap_or_else(|| problem.title.clone());
+    let node = message
+        .strip_prefix("unknown function `")
+        .and_then(|rest| rest.strip_suffix('`'))
+        .filter(|name| name.contains("n8n"));
+    if let Some(node) = node {
+        message = format!(
+            "`{node}` is an n8n node that needs the n8n backend; the playground runs the core \
+             nodes and the OWS tasks and calls"
+        );
+    }
+    match task {
+        Some(task) => format!("{task}: {message}"),
+        None => message,
+    }
+}
+
+async fn run_workflow(
+    source: &str,
+    input: Value,
+    services: &Services,
+    trace: Arc<Trace>,
+) -> Result<Value, String> {
+    let definition = ows_dsl::from_bytes(source.as_bytes()).map_err(|error| error.to_string())?;
+    // The workflows of the Examples menu are there to be run by `run.workflow`.
+    let others: Vec<_> = WORKFLOW_EXAMPLES
+        .iter()
+        .filter_map(|(_, _, source)| ows_dsl::from_bytes(source.as_bytes()).ok())
+        .collect();
+
+    let mut calls = BTreeSet::new();
+    for workflow in others.iter().chain([&definition]) {
+        core_calls(
+            &serde_json::to_value(workflow).unwrap_or_default(),
+            &mut calls,
+        );
+    }
+    let events = Arc::new(PageEvents::default());
+    let mut builder = Runtime::builder()
+        .with_policy(policy())
+        .with_local_events(events.clone(), events)
+        .with_process(Arc::new(PageProcesses(SendWrapper::new(
+            services.session.clone(),
+        ))))
+        .with_catalog_resolver(Arc::new(HttpCatalogResolver::new()))
+        .with_task_observer(trace.clone());
+    for name in calls {
+        let node = CoreNode {
+            name: name.clone(),
+            services: SendWrapper::new(services.clone()),
+        };
+        builder = builder.register_function(&name, Arc::new(node));
+    }
+    let runtime = builder.build().map_err(|error| describe(&error, None))?;
+
+    for other in &others {
+        // One that does not compile is only missed by a workflow that runs it.
+        let _ = runtime.register_definition(other);
+    }
+    let workflow = runtime
+        .register_definition_resolved(&definition)
+        .await
+        .map_err(|error| describe(&error, None))?;
+    runtime.run(workflow, input).await.map_err(|error| {
+        let task = trace.failed.lock().unwrap().clone();
+        describe(&error, task)
+    })
+}
+
+/// Runs a workflow on the current thread, which must be able to wait for timers and requests.
+pub(crate) async fn run_client_workflow(source: &str, input: Value, services: Services) -> Outcome {
+    let trace = Arc::new(Trace::default());
+    let result = run_workflow(source, input, &services, trace.clone()).await;
+    Outcome {
+        result,
+        steps: trace.take(),
+    }
+}
+
+struct PreparedRequest {
+    method: Method,
+    url: String,
+    headers: Vec<(String, String)>,
+    /// The endpoint's authentication policy, not yet applied.
+    authentication: Value,
+    body: Option<String>,
 }
 
 /// The parameters of a node function, with expressions evaluated except where the parameter is
@@ -548,200 +462,6 @@ fn resolve_parameters(
         resolved.insert(key.clone(), value);
     }
     Ok(Value::Object(resolved))
-}
-
-fn make_step(
-    name: String,
-    status: &str,
-    started: f64,
-    input: Option<String>,
-    output: Option<&Value>,
-) -> WorkflowExecutionStep {
-    WorkflowExecutionStep {
-        name,
-        status: status.to_string(),
-        duration_ms: Some(elapsed_ms(started)),
-        input_json: input,
-        output_json: output.and_then(|value| serde_json::to_string_pretty(value).ok()),
-    }
-}
-
-fn task_index(tasks: &[Value], target: &str) -> Option<usize> {
-    tasks.iter().position(|task| {
-        task_parts(task)
-            .ok()
-            .is_some_and(|(name, _, _)| name == target)
-    })
-}
-
-/// A duration written as parts: `{ "days": 1, "hours": 2, "minutes": 3, "seconds": 4,
-/// "milliseconds": 5 }`. Returns `None` when no known part is present.
-fn duration_from_parts(parts: &Value) -> Option<std::time::Duration> {
-    let units = [
-        ("days", 86_400.0),
-        ("hours", 3_600.0),
-        ("minutes", 60.0),
-        ("seconds", 1.0),
-        ("milliseconds", 0.001),
-    ];
-    let mut seconds = 0.0;
-    let mut found = false;
-    for (unit, size) in units {
-        if let Some(value) = parts.get(unit).and_then(Value::as_f64) {
-            seconds += value * size;
-            found = true;
-        }
-    }
-    found.then(|| std::time::Duration::from_secs_f64(seconds.max(0.0)))
-}
-
-/// Parses an ISO 8601 duration such as `PT1S`, `PT0.5S`, `PT2M3S` or `P1DT1H`.
-fn parse_duration(text: &str) -> Option<std::time::Duration> {
-    let rest = text.strip_prefix('P')?;
-    let (date, time) = match rest.split_once('T') {
-        Some((date, time)) => (date, time),
-        None => (rest, ""),
-    };
-    let mut seconds = 0.0;
-    {
-        let (part, unit_seconds) = (date, 86_400.0);
-        if let Some(days) = part.strip_suffix('D') {
-            seconds += days.parse::<f64>().ok()? * unit_seconds;
-        } else if !part.is_empty() {
-            return None;
-        }
-    }
-    let mut number = String::new();
-    for character in time.chars() {
-        if character.is_ascii_digit() || character == '.' {
-            number.push(character);
-            continue;
-        }
-        let value: f64 = number.parse().ok()?;
-        number.clear();
-        seconds += match character {
-            'H' => value * 3600.0,
-            'M' => value * 60.0,
-            'S' => value,
-            _ => return None,
-        };
-    }
-    if !number.is_empty() {
-        return None;
-    }
-    Some(std::time::Duration::from_secs_f64(seconds))
-}
-
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(value) => value.as_f64().is_some_and(|number| number != 0.0),
-        Value::String(value) => !value.is_empty(),
-        _ => true,
-    }
-}
-
-async fn call_http(
-    args: &Value,
-    input: &Value,
-    variables: &Map<String, Value>,
-) -> Result<Value, String> {
-    let args = resolve_value(args, input, variables)?;
-    let method = args["method"]
-        .as_str()
-        .unwrap_or("get")
-        .to_ascii_uppercase();
-    let method = Method::from_bytes(method.as_bytes())
-        .map_err(|error| format!("invalid HTTP method: {error}"))?;
-    let endpoint = args["endpoint"]
-        .as_str()
-        .or_else(|| args["endpoint"]["uri"].as_str())
-        .filter(|endpoint| !endpoint.trim().is_empty())
-        .ok_or("missing HTTP endpoint")?;
-    let mut headers = Vec::new();
-    if let Some(map) = args["headers"].as_object() {
-        for (key, value) in map {
-            // Browsers forbid setting User-Agent and ignore it for fetch requests.
-            if key.eq_ignore_ascii_case("user-agent") {
-                continue;
-            }
-            let value = value
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| value.to_string());
-            headers.push((key.clone(), value));
-        }
-    }
-    let body = args.get("body").map(|body| {
-        body.as_str()
-            .map(str::to_string)
-            .unwrap_or_else(|| body.to_string())
-    });
-    let HttpResponse {
-        status,
-        content_type,
-        text,
-        ..
-    } = send_request(method, endpoint, headers, body).await?;
-    if !(200..300).contains(&status) {
-        return Err(format!("HTTP request returned status {status}: {text}"));
-    }
-    let content = if content_type.contains("json") {
-        serde_json::from_str(&text).unwrap_or(Value::String(text))
-    } else {
-        Value::String(text)
-    };
-    if args["output"].as_str() == Some("response") {
-        Ok(json!({ "statusCode": status, "content": content }))
-    } else {
-        Ok(content)
-    }
-}
-
-fn task_parts(task: &Value) -> Result<(String, String, &Value), String> {
-    let object = task
-        .as_object()
-        .ok_or_else(|| "task must be an object".to_string())?;
-    if let Some(name) = object.get("name").and_then(Value::as_str) {
-        let (kind, _) = find_task_kind(object)
-            .ok_or_else(|| format!("{name}: could not determine task type"))?;
-        return Ok((name.to_string(), kind.clone(), task));
-    }
-    let (name, body) = object
-        .iter()
-        .next()
-        .ok_or_else(|| "task object is empty".to_string())?;
-    let (kind, _) = body
-        .as_object()
-        .and_then(find_task_kind)
-        .ok_or_else(|| format!("{name}: could not determine task type"))?;
-    Ok((name.clone(), kind.clone(), body))
-}
-
-fn is_task_kind(key: &str) -> bool {
-    matches!(
-        key,
-        "call"
-            | "do"
-            | "emit"
-            | "for"
-            | "fork"
-            | "listen"
-            | "raise"
-            | "run"
-            | "set"
-            | "switch"
-            | "try"
-            | "wait"
-    )
-}
-
-fn find_task_kind(fields: &Map<String, Value>) -> Option<(&String, &Value)> {
-    fields
-        .iter()
-        .find(|(key, _)| key.as_str() != "do" && is_task_kind(key))
-        .or_else(|| fields.get_key_value("do"))
 }
 
 fn resolve_value(
@@ -790,12 +510,304 @@ fn evaluate_expression(
         .map_err(|error| error.to_string())
 }
 
+/// Fills the expressions of a value as the ows-rs runtime does for an HTTP call: a string may
+/// be one expression or have expressions inside it.
+fn interpolate(
+    value: &Value,
+    input: &Value,
+    variables: &Map<String, Value>,
+) -> Result<Value, String> {
+    use ows_core::ExpressionEngine as _;
+    match value {
+        Value::String(source) => ows_expressions::JqEngine::new()
+            .evaluate_interpolation(source, input, variables)
+            .map_err(|error| error.to_string()),
+        Value::Array(values) => values
+            .iter()
+            .map(|value| interpolate(value, input, variables))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(key, value)| {
+                interpolate(value, input, variables).map(|value| (key.clone(), value))
+            })
+            .collect::<Result<Map<String, Value>, _>>()
+            .map(Value::Object),
+        _ => Ok(value.clone()),
+    }
+}
+
+/// Builds the request an HTTP call's `with` describes.
+fn prepare_http(
+    args: &Value,
+    input: &Value,
+    variables: &Map<String, Value>,
+) -> Result<PreparedRequest, String> {
+    let args = interpolate(args, input, variables)?;
+    let method = args["method"]
+        .as_str()
+        .unwrap_or("get")
+        .to_ascii_uppercase();
+    let method = Method::from_bytes(method.as_bytes())
+        .map_err(|error| format!("invalid HTTP method: {error}"))?;
+    let endpoint = args["endpoint"]
+        .as_str()
+        .or_else(|| args["endpoint"]["uri"].as_str())
+        .filter(|endpoint| !endpoint.trim().is_empty())
+        .ok_or("missing HTTP endpoint")?;
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned)
+    };
+    let authentication = args["endpoint"]["authentication"].clone();
+    let mut headers = Vec::new();
+    if let Some(map) = args["headers"].as_object() {
+        for (key, value) in map {
+            // Browsers forbid setting User-Agent and ignore it for fetch requests.
+            if key.eq_ignore_ascii_case("user-agent")
+                || (!authentication.is_null() && key.eq_ignore_ascii_case("authorization"))
+            {
+                continue;
+            }
+            headers.push((key.clone(), text(value)));
+        }
+    }
+    let query = args["query"].as_object().filter(|query| !query.is_empty());
+    let url = match query {
+        Some(query) => {
+            let mut encoded = form_urlencoded::Serializer::new(String::new());
+            for (name, value) in query {
+                encoded.append_pair(name, &text(value));
+            }
+            let (address, fragment) = endpoint
+                .split_once('#')
+                .map_or((endpoint, None), |(address, rest)| (address, Some(rest)));
+            let joint = if address.contains('?') { '&' } else { '?' };
+            let mut url = format!("{address}{joint}{}", encoded.finish());
+            if let Some(fragment) = fragment {
+                url.push('#');
+                url.push_str(fragment);
+            }
+            url
+        }
+        None => endpoint.to_owned(),
+    };
+    let body = args.get("body").map(text);
+    Ok(PreparedRequest {
+        method,
+        url,
+        headers,
+        authentication,
+        body,
+    })
+}
+
+/// Sends a request, signing in the way its authentication policy says.
+async fn send_signed(mut request: PreparedRequest) -> Result<HttpResponse, String> {
+    let policy = std::mem::take(&mut request.authentication);
+    let runtime = Runtime::builder()
+        .with_policy(self::policy())
+        .build()
+        .map_err(|error| describe(&error, None))?;
+    let sign = |challenge: Option<String>| {
+        let (runtime, policy) = (&runtime, &policy);
+        let (method, url) = (request.method.to_string(), request.url.clone());
+        async move {
+            if policy.is_null() {
+                return Ok(None);
+            }
+            runtime
+                .authorization_header(policy, &method, &url, challenge.as_deref())
+                .await
+                .map_err(|error| describe(&error, None))
+        }
+    };
+    let mut headers = request.headers.clone();
+    if let Some(header) = sign(None).await? {
+        headers.push(("Authorization".to_owned(), header));
+    }
+    let response = send_request(
+        request.method.clone(),
+        &request.url,
+        headers,
+        request.body.clone(),
+    )
+    .await?;
+    // Digest signs what the server challenges it with.
+    let challenge = response
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("www-authenticate"))
+        .map(|(_, value)| value.clone());
+    if response.status != 401 || challenge.is_none() {
+        return Ok(response);
+    }
+    let Some(header) = sign(challenge).await? else {
+        return Ok(response);
+    };
+    let mut headers = request.headers.clone();
+    headers.push(("Authorization".to_owned(), header));
+    send_request(
+        request.method.clone(),
+        &request.url,
+        headers,
+        request.body.clone(),
+    )
+    .await
+}
+
+/// Sends the request of a node's settings once, whatever the status of the answer.
+pub(crate) async fn send_once(args: &Value, input: &Value) -> ows_gpui_editor::HttpExchange {
+    let mut variables = Map::new();
+    variables.insert("input".to_owned(), input.clone());
+    let mut exchange = ows_gpui_editor::HttpExchange::default();
+    let request = match prepare_http(args, input, &variables) {
+        Ok(request) => request,
+        Err(error) => {
+            exchange.error = Some(error);
+            return exchange;
+        }
+    };
+    exchange.url = format!("{} {}", request.method, request.url);
+    let started = now_ms();
+    let sent = send_signed(request).await;
+    exchange.duration_ms = elapsed_ms(started);
+    match sent {
+        Ok(response) => {
+            exchange.status = Some(response.status);
+            exchange.headers = response.headers;
+            exchange.body = response.text;
+        }
+        Err(error) => exchange.error = Some(error),
+    }
+    exchange
+}
+
+/// Where workflows run. The desktop gives them a thread of their own, with the timers and
+/// sockets the runtime needs; a page runs them on its event loop.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct Engine {
+    jobs: tokio::sync::mpsc::UnboundedSender<Job>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+enum Job {
+    Run(String, Value, futures_channel::oneshot::Sender<Outcome>),
+    Send(
+        Value,
+        Value,
+        futures_channel::oneshot::Sender<ows_gpui_editor::HttpExchange>,
+    ),
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Engine {
+    pub(crate) fn new(host: crate::host::PlaygroundHost) -> Self {
+        let (jobs, mut queue) = tokio::sync::mpsc::unbounded_channel::<Job>();
+        std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            tokio::task::LocalSet::new().block_on(&runtime, async move {
+                let services = Services {
+                    session: Rc::new(crate::host::session()),
+                    host: Rc::new(host),
+                };
+                while let Some(job) = queue.recv().await {
+                    let services = services.clone();
+                    tokio::task::spawn_local(async move {
+                        match job {
+                            Job::Run(source, input, reply) => {
+                                let _ =
+                                    reply.send(run_client_workflow(&source, input, services).await);
+                            }
+                            Job::Send(args, input, reply) => {
+                                let _ = reply.send(send_once(&args, &input).await);
+                            }
+                        }
+                    });
+                }
+            });
+        });
+        Self { jobs }
+    }
+
+    pub(crate) fn run(
+        &self,
+        source: String,
+        input: Value,
+    ) -> impl Future<Output = Outcome> + use<> {
+        let (reply, answer) = futures_channel::oneshot::channel();
+        let _ = self.jobs.send(Job::Run(source, input, reply));
+        async move {
+            answer.await.unwrap_or_else(|_| Outcome {
+                result: Err("the workflow runner stopped".to_owned()),
+                steps: Vec::new(),
+            })
+        }
+    }
+
+    pub(crate) fn send(
+        &self,
+        args: Value,
+        input: Value,
+    ) -> impl Future<Output = ows_gpui_editor::HttpExchange> + use<> {
+        let (reply, answer) = futures_channel::oneshot::channel();
+        let _ = self.jobs.send(Job::Send(args, input, reply));
+        async move {
+            answer
+                .await
+                .unwrap_or_else(|_| ows_gpui_editor::HttpExchange {
+                    error: Some("the workflow runner stopped".to_owned()),
+                    ..Default::default()
+                })
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) struct Engine {
+    services: Services,
+}
+
+#[cfg(target_family = "wasm")]
+impl Engine {
+    pub(crate) fn new(host: crate::host::PlaygroundHost) -> Self {
+        Self {
+            services: Services {
+                session: Rc::new(crate::host::session()),
+                host: Rc::new(host),
+            },
+        }
+    }
+
+    pub(crate) fn run(
+        &self,
+        source: String,
+        input: Value,
+    ) -> impl Future<Output = Outcome> + use<> {
+        let services = self.services.clone();
+        async move { run_client_workflow(&source, input, services).await }
+    }
+
+    pub(crate) fn send(
+        &self,
+        args: Value,
+        input: Value,
+    ) -> impl Future<Output = ows_gpui_editor::HttpExchange> + use<> {
+        async move { send_once(&args, &input).await }
+    }
+}
+
 /// What a server answered.
 pub(crate) struct HttpResponse {
     pub status: u16,
-    pub content_type: String,
-    /// The session an MCP server started.
-    pub session: Option<String>,
+    pub headers: Vec<(String, String)>,
     pub text: String,
 }
 
@@ -807,7 +819,18 @@ pub(crate) async fn send_request(
     headers: Vec<(String, String)>,
     body: Option<String>,
 ) -> Result<HttpResponse, String> {
-    let mut request = gloo_net::http::RequestBuilder::new(endpoint).method(method);
+    // gloo adds a stray `&` to an address that already has a query, so it gets the two apart.
+    let (address, query) = endpoint.split_once('?').unwrap_or((endpoint, ""));
+    let query: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .collect();
+    let mut request = gloo_net::http::RequestBuilder::new(address)
+        .method(method)
+        .query(
+            query
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        );
     for (key, value) in &headers {
         request = request.header(key, value);
     }
@@ -825,16 +848,14 @@ pub(crate) async fn send_request(
         format!("HTTP request failed; check the URL and the server's CORS policy: {error}")
     })?;
     let status = response.status();
-    let content_type = response.headers().get("content-type").unwrap_or_default();
-    let session = response.headers().get("mcp-session-id");
+    let headers = response.headers().entries().collect();
     let text = response
         .text()
         .await
         .map_err(|error| format!("could not read HTTP response: {error}"))?;
     Ok(HttpResponse {
         status,
-        content_type,
-        session,
+        headers,
         text,
     })
 }
@@ -862,21 +883,24 @@ pub(crate) async fn send_request(
             Ok(response) => response,
             Err(ureq::Error::Status(_, response)) => response,
             Err(error) => {
-                return Err(format!(
-                    "HTTP request failed; check the URL and the server's CORS policy: {error}"
-                ));
+                return Err(format!("HTTP request failed; check the URL: {error}"));
             }
         };
         let status = response.status();
-        let content_type = response.content_type().to_owned();
-        let session = response.header("mcp-session-id").map(str::to_owned);
+        let headers = response
+            .headers_names()
+            .into_iter()
+            .filter_map(|name| {
+                let value = response.header(&name)?.to_owned();
+                Some((name, value))
+            })
+            .collect();
         let text = response
             .into_string()
             .map_err(|error| format!("could not read HTTP response: {error}"))?;
         Ok(HttpResponse {
             status,
-            content_type,
-            session,
+            headers,
             text,
         })
     })
@@ -915,6 +939,7 @@ pub async fn fetch_text(url: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::examples::STARTER_WORKFLOW;
+    use futures_util::future::LocalBoxFuture;
     use ows_nodes::Question;
 
     /// Answers every question with the field's default, or a stand-in when it has none.
@@ -946,18 +971,29 @@ mod tests {
         }
     }
 
-    fn run_in(session: &Session, source: &str, input: Value) -> Result<Value, String> {
+    /// Runs a future the way the desktop's workflow thread does.
+    fn block_on<F: Future>(future: F) -> F::Output {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, future)
+    }
+
+    fn outcome(session: &Rc<Session>, source: &str, input: Value) -> Outcome {
         let services = Services {
-            session,
-            host: &TestHost,
-            depth: 0,
+            session: session.clone(),
+            host: Rc::new(TestHost),
         };
-        futures_executor::block_on(run_client_workflow(source, input, services))
-            .map(|(output, _)| output)
+        block_on(run_client_workflow(source, input, services))
+    }
+
+    fn run_in(session: &Rc<Session>, source: &str, input: Value) -> Result<Value, String> {
+        outcome(session, source, input).result
     }
 
     fn run(source: &str, input: Value) -> Result<Value, String> {
-        run_in(&Session::default(), source, input)
+        run_in(&Rc::default(), source, input)
     }
 
     /// What a core node's workflow must do, with its default settings and the sample input.
@@ -1006,7 +1042,7 @@ mod tests {
             "Execute Command" | "SSH" => Expect::Error("off by default"),
             "FTP" | "Send Email" => Expect::Error("needs a value in `host`"),
             "Git" => Expect::Error("not a repository"),
-            "GraphQL" | "HTTP Request" => Expect::Error("missing HTTP endpoint"),
+            "GraphQL" | "HTTP Request" => Expect::Error("missing `endpoint`"),
             "Guardrails" => Expect::Error("needs text in `text`"),
             "JWT" | "TOTP" => Expect::Error("needs a value in `secret`"),
             "LDAP" => Expect::Error("needs a value in `baseDn`"),
@@ -1016,7 +1052,7 @@ mod tests {
             "Sort" => Expect::Error("needs a value in `key`"),
             "Stop And Error" => Expect::Error("Workflow error"),
             // Asks a local n8n for its workflows, which needs its API key.
-            "n8n" => Expect::Error("HTTP request"),
+            "n8n" => Expect::Error("http request"),
             _ => Expect::Error("an expectation is missing for this node"),
         }
     }
@@ -1037,7 +1073,7 @@ mod tests {
                 validate_ows(&source).valid,
                 "{label} is not valid OWS: {source}"
             );
-            let session = Session::default().with_files_in(folder.clone());
+            let session = Rc::new(Session::default().with_files_in(folder.clone()));
             let result = run_in(&session, &source, input.clone());
             let problem = match (expectation(label, &input), result) {
                 (Expect::Output(expected), Ok(output)) if output == expected => None,
@@ -1095,7 +1131,7 @@ mod tests {
 
     #[test]
     fn tables_and_files_outlast_a_run() {
-        let session = Session::default();
+        let session = Rc::new(Session::default());
         let workflow = |task: Value| {
             json!({"document": {"dsl": "1.0.3", "namespace": "test", "name": "state", "version": "0.1.0"}, "do": [task]})
                 .to_string()
@@ -1132,28 +1168,37 @@ mod tests {
     }
 
     #[test]
-    fn wait_duration_parses_iso_8601() {
+    fn an_http_request_is_built_from_its_parameters_and_authentication() {
+        let args = json!({
+            "method": "post",
+            "endpoint": {
+                "uri": "https://example.com/items/${ .id }#top",
+                "authentication": {"basic": {"username": "ada", "password": "${ .secret }"}}
+            },
+            "query": {"q": "a b&c", "id": "${ .id }"},
+            "headers": {"authorization": "replaced", "X-Name": "item ${ .id }"},
+            "body": {"n": "${ .id }"}
+        });
+        let input = json!({"id": 7, "secret": "pw"});
+        let request = super::prepare_http(&args, &input, &Default::default()).unwrap();
+        assert_eq!(request.method.as_str(), "POST");
         assert_eq!(
-            parse_duration("PT1S"),
-            Some(std::time::Duration::from_secs(1))
+            request.url,
+            "https://example.com/items/7?q=a+b%26c&id=7#top"
         );
         assert_eq!(
-            parse_duration("PT0.5S"),
-            Some(std::time::Duration::from_millis(500))
+            request.headers,
+            [("X-Name".to_owned(), "item 7".to_owned())]
         );
-        assert_eq!(
-            parse_duration("PT2M3S"),
-            Some(std::time::Duration::from_secs(123))
-        );
-        assert_eq!(
-            parse_duration("P1DT1H"),
-            Some(std::time::Duration::from_secs(90_000))
-        );
-        assert_eq!(parse_duration("1 second"), None);
-        assert_eq!(
-            duration_from_parts(&json!({"milliseconds": 1})),
-            Some(std::time::Duration::from_millis(1))
-        );
+        // Signing in is the runtime's job, done as the request is sent.
+        let header = block_on(Runtime::builder().build().unwrap().authorization_header(
+            &request.authentication,
+            "POST",
+            &request.url,
+            None,
+        ));
+        assert_eq!(header.unwrap().as_deref(), Some("Basic YWRhOnB3"));
+        assert_eq!(request.body.as_deref(), Some(r#"{"n":7}"#));
     }
 
     #[test]
@@ -1260,5 +1305,56 @@ mod tests {
             .unwrap();
         let (definition, _) = normalize_import(source).expect("raise example should load");
         assert!(run(&definition, json!({})).is_err());
+    }
+
+    #[test]
+    fn a_run_reports_every_task_it_started() {
+        let source = json!({
+            "document": {"dsl": "1.0.3", "namespace": "test", "name": "trace", "version": "0.1.0"},
+            "do": [
+                {"group": {"do": [{"first": {"set": {"n": 1}}}]}},
+                {"fail": {"raise": {"error": {"type": "https://example.com/e", "status": 400, "title": "No"}}}}
+            ]
+        })
+        .to_string();
+        let outcome = outcome(&Rc::default(), &source, json!({}));
+        assert_eq!(outcome.result, Err("fail: No".to_owned()));
+        let steps: Vec<_> = outcome
+            .steps
+            .iter()
+            .map(|step| (step.name.as_str(), step.status.as_str()))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                ("group", "succeeded"),
+                ("first", "succeeded"),
+                ("fail", "failed")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_workflow_cannot_read_local_files() {
+        let source = json!({
+            "document": {"dsl": "1.0.3", "namespace": "test", "name": "files", "version": "0.1.0"},
+            "do": [{"peek": {"call": "file:///etc/hostname"}}]
+        })
+        .to_string();
+        let error = run(&source, json!({})).unwrap_err();
+        assert!(error.contains("not allowed"), "{error}");
+    }
+
+    /// The desktop's workflow thread takes work and answers.
+    #[test]
+    fn the_engine_runs_a_workflow_on_its_own_thread() {
+        let (host, _questions) = crate::host::PlaygroundHost::new();
+        let engine = Engine::new(host);
+        let outcome =
+            futures_executor::block_on(engine.run(STARTER_WORKFLOW.to_owned(), json!({})));
+        assert_eq!(
+            outcome.result,
+            Ok(json!({"greeting": "Hello, Open Workflow Specification!"}))
+        );
     }
 }

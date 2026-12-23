@@ -3,7 +3,16 @@
 //! Business logic must never call `std::time::Instant::now()` directly. Instead
 //! it goes through the [`Clock`] trait so that tests can drive time explicitly.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// `std` cannot tell the time in a browser.
+#[cfg(not(target_family = "wasm"))]
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+#[cfg(not(target_family = "wasm"))]
+use tokio::time::sleep;
+#[cfg(target_family = "wasm")]
+use wasmtimer::tokio::sleep;
+#[cfg(target_family = "wasm")]
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// A clock used by the runtime to measure time and produce timestamps.
 #[async_trait::async_trait]
@@ -26,15 +35,13 @@ pub trait Clock: Send + Sync {
 /// The system clock backed by the real OS clock.
 #[derive(Debug, Clone)]
 pub struct SystemClock {
-    epoch: std::time::SystemTime,
+    epoch: SystemTime,
 }
 
 impl SystemClock {
     /// Creates a new system clock.
     pub fn new() -> Self {
-        Self {
-            epoch: std::time::UNIX_EPOCH,
-        }
+        Self { epoch: UNIX_EPOCH }
     }
 }
 
@@ -58,7 +65,7 @@ impl Clock for SystemClock {
     }
 
     async fn sleep(&self, duration: Duration) {
-        tokio::time::sleep(duration).await;
+        sleep(duration).await;
     }
 }
 

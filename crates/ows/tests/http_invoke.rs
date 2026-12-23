@@ -287,7 +287,6 @@ do:
     .unwrap();
     let wf = runtime.register_definition(&def).unwrap();
     let out = runtime.run(wf, Value::Null).await.unwrap();
-    let content = out["content"].as_str().unwrap();
-    // base64 of `{"x":1}`.
-    assert!(!content.is_empty());
+    // `raw` is the base64 of the response content itself.
+    assert_eq!(out, json!("eyJ4IjoxfQ=="));
 }

@@ -21,7 +21,6 @@ pub(crate) enum Control {
     /// An object or list written as JSON.
     Json,
     /// An object of texts, one `name: value` on each line.
-    Pairs,
     /// Every setting of the object that has no field of its own, one `name: value` on each
     /// line. Lists the keys that do have one.
     Extra(&'static [&'static str]),
@@ -38,6 +37,8 @@ pub(crate) struct Param {
     pub hint: &'static str,
     /// Shown only while the setting named first holds one of these values.
     pub when: Option<(&'static str, &'static [&'static str])>,
+    /// Emptying the field takes the setting out, instead of saving an empty value.
+    pub optional: bool,
 }
 
 const fn p(key: &'static str, label: &'static str, control: Control) -> Param {
@@ -47,6 +48,7 @@ const fn p(key: &'static str, label: &'static str, control: Control) -> Param {
         control,
         hint: "",
         when: None,
+        optional: false,
     }
 }
 
@@ -56,13 +58,18 @@ impl Param {
         self
     }
 
+    const fn optional(mut self) -> Self {
+        self.optional = true;
+        self
+    }
+
     const fn when(mut self, key: &'static str, values: &'static [&'static str]) -> Self {
         self.when = Some((key, values));
         self
     }
 }
 
-use Control::{Area, Choice, Code, Extra, Json, Lines, Number, Pairs, Rows, Secret, Text, Toggle};
+use Control::{Area, Choice, Code, Extra, Json, Lines, Number, Rows, Secret, Text, Toggle};
 
 const UNITS: &[(&str, &str)] = &[
     ("years", "Years"),
@@ -652,28 +659,120 @@ const XML: &[Param] = &[
 /// Settings that live outside `with`: the Code node's script and the Execute Command node.
 const SCRIPT: &[Param] =
     &[p("code", "JavaScript", Code).hint("$input.all() holds the items. Return the items.")];
+const RETURN: Param = p(
+    "return",
+    "Output",
+    Choice(&[
+        ("stdout", "Standard output"),
+        ("all", "Everything"),
+        ("code", "Exit code"),
+        ("stderr", "Error output"),
+        ("none", "Nothing"),
+    ]),
+);
 const SHELL: &[Param] = &[
     p("shell/command", "Command", Code),
     p("shell/arguments", "Arguments", Lines)
         .hint("One per line. Without any, the command runs in a shell."),
+    p("shell/stdin", "Standard input", Area).optional(),
+    p("shell/directory", "Working directory", Text).optional(),
+    RETURN,
+];
+const CONTAINER: &[Param] = &[
+    p("container/image", "Image", Text),
+    p("container/command", "Command", Text).optional(),
+    p("container/stdin", "Standard input", Area).optional(),
     p(
-        "return",
-        "Output",
+        "container/pullPolicy",
+        "Pull the image",
         Choice(&[
-            ("stdout", "Standard output"),
-            ("all", "Everything"),
-            ("code", "Exit code"),
-            ("stderr", "Error output"),
-            ("none", "Nothing"),
+            ("ifNotPresent", "If not present"),
+            ("always", "Always"),
+            ("never", "Never"),
         ]),
     ),
+    p(
+        "container/lifetime/cleanup",
+        "Delete the container",
+        Choice(&[
+            ("always", "When it ends"),
+            ("never", "Never"),
+            ("eventually", "Later"),
+        ]),
+    ),
+    p("container/lifetime/after", "Delete after", Text)
+        .hint("A duration such as PT5M.")
+        .optional()
+        .when("container/lifetime/cleanup", &["eventually"]),
+    RETURN,
 ];
+const CATCH: &[Param] = &[
+    p("as", "Error variable", Text)
+        .hint("error unless named.")
+        .optional(),
+    p("then", "After catching, go to", Text)
+        .hint("continue, exit, end or the name of a task.")
+        .optional(),
+];
+const FOREACH: &[Param] = &[
+    p("item", "Item variable", Text)
+        .hint("item unless named.")
+        .optional(),
+    p("at", "Index variable", Text)
+        .hint("index unless named.")
+        .optional(),
+    p("do", "Tasks for each one", Json)
+        .hint(r#"For example [{"note": {"set": {"seen": "${ $item }"}}}]"#)
+        .optional(),
+];
+
+/// Settings a task takes besides the ones its main form shows: a title, the pointer they are
+/// relative to, and the settings.
+pub(crate) fn extras(
+    definition: &serde_json::Value,
+) -> Option<(&'static str, &'static str, &'static [Param])> {
+    if definition["try"].is_array() {
+        return Some(("Error handling", "/catch", CATCH));
+    }
+    if definition["listen"].is_object() {
+        return Some(("For each event", "/foreach", FOREACH));
+    }
+    if definition["call"] == "asyncapi" && definition["with"]["subscription"].is_object() {
+        return Some(("For each message", "/with/subscription/foreach", FOREACH));
+    }
+    None
+}
+
 const MCP: &[Param] = &[
+    p("transport/http/endpoint", "MCP server address", Text),
+    p(
+        "method",
+        "Method",
+        Choice(&[
+            ("tools/call", "Call a tool"),
+            ("tools/list", "List tools"),
+            ("prompts/get", "Get a prompt"),
+            ("prompts/list", "List prompts"),
+            ("resources/read", "Read a resource"),
+            ("resources/list", "List resources"),
+            ("resources/templates/list", "List resource templates"),
+        ]),
+    ),
+    p("parameters/name", "Name", Text),
+    p("parameters/arguments", "Arguments", Json),
+];
+/// The fields of MCP calls written before the runtime took the specification's.
+const MCP_OLDER: &[Param] = &[
     p("endpoint", "MCP server address", Text),
     p("tool", "Tool", Text),
     p("arguments", "Arguments", Json),
 ];
 const AGENT: &[Param] = &[
+    p("server", "Agent address", Text),
+    p("parameters/message/parts/0/text", "Message", Area),
+    p("method", "Method", Text),
+];
+const AGENT_OLDER: &[Param] = &[
     p("endpoint", "Agent address", Text),
     p("params/message/parts/0/text", "Message", Area),
     p("method", "Method", Text),
@@ -702,24 +801,6 @@ const LISTEN: &[Param] = &[
     ),
 ];
 
-const METHOD: Param = p(
-    "method",
-    "Method",
-    Choice(&[
-        ("get", "GET"),
-        ("post", "POST"),
-        ("put", "PUT"),
-        ("patch", "PATCH"),
-        ("delete", "DELETE"),
-        ("head", "HEAD"),
-        ("options", "OPTIONS"),
-    ]),
-);
-const QUERY: Param = p("query", "Query parameters", Pairs).hint("One per line, as name: value");
-const HEADERS: Param = p("headers", "Headers", Pairs).hint("One per line, as name: value");
-const BODY: Param = p("body", "Body", Json)
-    .hint("JSON, or an expression such as ${ . }")
-    .when("method", &["post", "put", "patch", "delete"]);
 const RESPONSE: Param = p(
     "output",
     "Response",
@@ -730,23 +811,6 @@ const RESPONSE: Param = p(
     ]),
 );
 
-const HTTP: &[Param] = &[
-    METHOD,
-    p("endpoint", "URL", Text),
-    QUERY,
-    HEADERS,
-    BODY,
-    RESPONSE,
-];
-/// An endpoint written as an object, which keeps its authentication beside the address.
-const HTTP_ENDPOINT_OBJECT: &[Param] = &[
-    METHOD,
-    p("endpoint/uri", "URL", Text).hint("Authentication for this address is under Show advanced."),
-    QUERY,
-    HEADERS,
-    BODY,
-    RESPONSE,
-];
 const OPENAPI: &[Param] = &[
     p("document/endpoint", "OpenAPI document address", Text),
     p("operationId", "Operation ID", Text),
@@ -760,11 +824,10 @@ const APP: &[Param] = &[
         .hint("One per line, as name: value. No runner here calls this service."),
 ];
 
-/// The settings of an HTTP or OpenAPI call. Its panel also offers the call target.
+/// The settings of an OpenAPI call. Its panel also offers the call target. HTTP calls have a
+/// view of their own.
 pub(crate) fn for_call(definition: &serde_json::Value) -> Option<&'static [Param]> {
     match definition["call"].as_str()? {
-        "http" if definition["with"]["endpoint"].is_object() => Some(HTTP_ENDPOINT_OBJECT),
-        "http" => Some(HTTP),
         "openapi" => Some(OPENAPI),
         _ => None,
     }
@@ -823,7 +886,11 @@ pub(crate) fn for_task(
 ) -> Option<(&'static str, &'static [Param])> {
     if let Some(call) = definition["call"].as_str() {
         return match (call, node) {
+            ("mcp", _) if definition["with"]["tool"].is_string() => Some(("/with", MCP_OLDER)),
             ("mcp", _) => Some(("/with", MCP)),
+            ("a2a", _) if definition["with"]["endpoint"].is_string() => {
+                Some(("/with", AGENT_OLDER))
+            }
             ("a2a", _) => Some(("/with", AGENT)),
             ("http", Some("n8n-nodes-base.graphql")) => Some(("/with", GRAPHQL)),
             ("http", Some("n8n-nodes-base.n8n")) => Some(("/with", N8N_API)),
@@ -839,6 +906,9 @@ pub(crate) fn for_task(
     }
     if definition["run"]["shell"].is_object() {
         return Some(("/run", SHELL));
+    }
+    if definition["run"]["container"].is_object() {
+        return Some(("/run", CONTAINER));
     }
     None
 }

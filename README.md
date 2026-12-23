@@ -15,7 +15,7 @@ those are adapters behind stable core traits.
 - **Specification compliant**: core DSL model mirrors OWS **1.0.3**.
 - **Implemented**: all twelve OWS task types (`set`, `do`, `for`, `fork`,
   `switch`, `try`, `emit`, `listen`, `raise`, `run`, `call`, `wait`), the jq
-  runtime expression engine, data-flow pipeline, retries, timeouts, flow
+  runtime expression engine (and JavaScript behind the `js` feature), data-flow pipeline, retries, timeouts, flow
   directives, lifecycle events, and an in-memory event broker. The `listen`
   task supports `one`/`any`/`all` consumption with `foreach` iteration and
   correlation grouping, and the `call` task bundles HTTP, OpenAPI, gRPC,
@@ -74,7 +74,8 @@ ows/
 
 The definition model uses the official
 [`serverless_workflow_core`](https://github.com/open-workflow-specification/sdk-rust)
-SDK as the primary representation of OWS workflow definitions. The runtime
+SDK as the primary representation of OWS workflow definitions, as a
+[patched copy](vendor/serverless_workflow_core/PATCHES.md) in `vendor/`. The runtime
 introduces its own optimized, executable IR while preserving the exact semantics
 of the original definition.
 
@@ -87,15 +88,9 @@ See [`docs/architecture.md`](docs/architecture.md) and
 
 ## Installation
 
-```sh
-cargo add --git https://github.com/open-workflow-specification/sdk-rust  # pinned by the workspace
-# then use the workspace crates
-```
-
-Or clone this repository and build the workspace:
+Clone this repository and build the workspace; the SDK is included:
 
 ```sh
-git clone https://github.com/open-workflow-specification/sdk-rust  # not required; SDK is a git dep
 cargo build --workspace
 cargo test --workspace
 ```
@@ -160,6 +155,9 @@ deny-by-default:
 cargo run -p ows-cli -- run workflow.yaml \
   --allow-network \
   --allow-scripts \
+  --allow-files \
+  --allow-volumes \
+  --default-catalog ./catalog \
   --secret token=abc123 \
   --catalog https://catalog.example/components=./catalog.yaml
 ```
@@ -262,5 +260,5 @@ Roadmap items implemented:
 
 ## License
 
-MIT. The official OWS SDK (`serverless_workflow_core`) is Apache-2.0 and is used
-as a git dependency.
+MIT. The official OWS SDK (`serverless_workflow_core`) is Apache-2.0; a patched copy
+of it is kept in `vendor/`.

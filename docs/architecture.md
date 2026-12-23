@@ -54,7 +54,8 @@ Error categories are never collapsed:
 The workflow definition model uses the official
 [`serverless_workflow_core`](https://github.com/open-workflow-specification/sdk-rust)
 SDK as the primary representation, so the runtime does not duplicate the OWS DSL
-model. The compiler walks the SDK types and produces an optimized, executable IR
+model. The workspace builds a
+[patched copy](../vendor/serverless_workflow_core/PATCHES.md) of it. The compiler walks the SDK types and produces an optimized, executable IR
 (`CompiledWorkflow`, `CompiledTask`, `CompiledTaskKind`) that is designed for
 execution rather than serialization.
 

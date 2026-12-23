@@ -10,7 +10,9 @@ repository.workspace = true
 [features]
 default = ["http", "validation"]
 # Enables the built-in HTTP and OpenAPI function invokers.
-http = ["dep:reqwest", "dep:base64"]
+http = ["dep:reqwest", "dep:base64", "dep:md-5", "dep:sha2", "dep:hmac"]
+# JavaScript as the runtime expression language (`evaluate.language: js`). Native only.
+js = ["ows-expressions/js"]
 # Enables JSON Schema input/output validation.
 validation = ["dep:jsonschema"]
 # Enables the native protobuf/HTTP-2 gRPC transport (dynamic messages).
@@ -28,7 +30,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+# The browser has no threads, files or processes; see the native table below.
+tokio = { version = "1", features = ["sync", "macros", "rt"] }
 tracing = { workspace = true }
 async-trait = { workspace = true }
 regex = { workspace = true }
@@ -36,9 +39,13 @@ http = { workspace = true }
 indexmap = { workspace = true }
 url = { workspace = true }
 chrono = { workspace = true }
-jsonschema = { workspace = true, optional = true }
+# Without the defaults, which read files and use a blocking HTTP client.
+jsonschema = { version = "0.18", default-features = false, features = ["draft201909", "draft202012"], optional = true }
 reqwest = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
+md-5 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
 ows-core = { path = "../ows-core" }
 ows-dsl = { path = "../ows-dsl" }
 ows-expressions = { path = "../ows-expressions" }
@@ -52,6 +59,17 @@ prost-types = { version = "0.13", optional = true }
 prost-reflect = { version = "0.14", features = ["serde"], optional = true }
 protox = { version = "0.7", optional = true }
 protox-parse = { version = "0.7", optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { workspace = true }
+jsonschema = { workspace = true, optional = true }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+futures-util = "0.3"
+getrandom = { version = "0.3", features = ["wasm_js"] }
+send_wrapper = { version = "0.6", features = ["futures"] }
+wasm-bindgen-futures = "0.4"
+wasmtimer = "0.4"
 
 [dev-dependencies]
 ows-testing = { path = "../ows-testing" }

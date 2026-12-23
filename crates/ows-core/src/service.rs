@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::error::WorkflowError;
+use crate::error::{ErrorKind, ProblemDetails, StandardErrorType, WorkflowError};
 use crate::expression::{ExpressionContext, ExpressionValue};
 
 /// A generic outbound service request.
@@ -197,6 +197,33 @@ pub struct ProcessResult {
 ///
 /// This is where script execution is gated behind policy. Implementations must
 /// respect cancellation and timeouts.
+/// Everything `run.container` asks for.
+#[derive(Debug, Clone, Default)]
+pub struct ContainerSpec {
+    /// The image to run.
+    pub image: String,
+    /// The container's name.
+    pub name: Option<String>,
+    /// A shell command to run in the container instead of its entry point. The
+    /// arguments are its `$1`, `$2`, and so on.
+    pub command: Option<String>,
+    /// Published ports, host to container.
+    pub ports: Vec<(u16, u16)>,
+    /// Mounted volumes, host path to container path.
+    pub volumes: Vec<(String, String)>,
+    /// Environment variables.
+    pub environment: HashMap<String, String>,
+    /// Arguments.
+    pub arguments: Vec<String>,
+    /// What is written to standard input.
+    pub stdin: Option<String>,
+    /// When to delete the container: `always`, `never`, or `eventually` with a
+    /// delay. Without one it is deleted once it has run.
+    pub lifetime: Option<(String, Option<std::time::Duration>)>,
+    /// When to pull the image: `ifNotPresent`, `always` or `never`.
+    pub pull_policy: Option<String>,
+}
+
 #[async_trait::async_trait]
 pub trait ProcessRunner: Send + Sync {
     /// Runs a shell command.
@@ -226,6 +253,93 @@ pub trait ProcessRunner: Send + Sync {
         env: &HashMap<String, String>,
         stdin: Option<String>,
     ) -> Result<ProcessResult, WorkflowError>;
+
+    /// Runs a script that hands back a value rather than writing text, given
+    /// the task's `input`. `None`, the default, leaves the script to
+    /// [`ProcessRunner::run_script`].
+    async fn evaluate_script(
+        &self,
+        _language: &str,
+        _code: &str,
+        _arguments: &[String],
+        _env: &HashMap<String, String>,
+        _input: &Value,
+    ) -> Result<Option<Value>, WorkflowError> {
+        Ok(None)
+    }
+
+    /// Runs a shell command in a working directory. Runners that only
+    /// implement [`ProcessRunner::run_shell`] refuse a directory.
+    async fn run_shell_in(
+        &self,
+        directory: Option<&str>,
+        command: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+        stdin: Option<String>,
+    ) -> Result<ProcessResult, WorkflowError> {
+        if let Some(directory) = directory {
+            return Err(WorkflowError::new(
+                ErrorKind::Policy,
+                ProblemDetails::standard(StandardErrorType::Runtime).with_detail(format!(
+                    "this process runner cannot run a command in `{directory}`"
+                )),
+            ));
+        }
+        self.run_shell(command, args, env, stdin).await
+    }
+
+    /// Runs a container with all of its settings. Runners that only implement
+    /// [`ProcessRunner::run_container`] refuse the settings it cannot carry,
+    /// rather than ignore them.
+    async fn run_container_spec(
+        &self,
+        spec: &ContainerSpec,
+    ) -> Result<ProcessResult, WorkflowError> {
+        if spec.pull_policy.is_some()
+            || spec.lifetime.is_some()
+            || spec.name.is_some()
+            || spec.command.is_some()
+            || !spec.ports.is_empty()
+            || !spec.volumes.is_empty()
+        {
+            return Err(WorkflowError::new(
+                ErrorKind::Policy,
+                ProblemDetails::standard(StandardErrorType::Runtime).with_detail(
+                    "this process runner cannot apply a container name, command, ports, volumes, \
+                     lifetime or pull policy",
+                ),
+            ));
+        }
+        self.run_container(
+            &spec.image,
+            &spec.arguments,
+            &spec.environment,
+            spec.stdin.clone(),
+        )
+        .await
+    }
+
+    /// Starts a program and exchanges JSON lines with it, as the MCP `stdio`
+    /// transport does. Each message is written in turn, and one that has an
+    /// `id` is answered before the next is sent. Returns the answers.
+    ///
+    /// Runners that cannot hold such a conversation refuse it.
+    async fn converse(
+        &self,
+        command: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+        messages: &[Value],
+    ) -> Result<Vec<Value>, WorkflowError> {
+        let _ = (args, env, messages);
+        Err(WorkflowError::new(
+            ErrorKind::Policy,
+            ProblemDetails::standard(StandardErrorType::Runtime).with_detail(format!(
+                "this runtime cannot run `{command}`; configure a process runner that can"
+            )),
+        ))
+    }
 }
 
 /// The result of a task execution.

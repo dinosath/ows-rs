@@ -56,12 +56,19 @@ enum Command {
         /// Allow outbound network access (deny-by-default).
         #[arg(long)]
         allow_network: bool,
+        /// Allow workflows to read local files through `file://` addresses
+        /// (deny-by-default).
+        #[arg(long)]
+        allow_files: bool,
         /// Allow shell/script execution for `run` tasks (deny-by-default).
         #[arg(long)]
         allow_scripts: bool,
         /// Allow container execution for `run` tasks via Docker (deny-by-default).
         #[arg(long)]
         allow_containers: bool,
+        /// Allow containers to mount host directories (deny-by-default).
+        #[arg(long)]
+        allow_volumes: bool,
         /// A secret as `NAME=VALUE` (repeatable), exposed as `$secrets`.
         #[arg(long = "secret", value_name = "NAME=VALUE")]
         secrets: Vec<String>,
@@ -72,6 +79,10 @@ enum Command {
         /// Enable the filesystem catalog resolver (for `file://` endpoints).
         #[arg(long)]
         catalog_files: bool,
+        /// Where `name:version@default` calls come from: a directory, or the
+        /// URL of a catalog.
+        #[arg(long, value_name = "DIRECTORY|URL")]
+        default_catalog: Option<String>,
     },
     /// Runs the OWS Conformance Test Kit against this runtime.
     Conformance {
@@ -144,11 +155,14 @@ async fn main() {
             chapter_to,
             output: output_path,
             allow_network,
+            allow_files,
             allow_scripts,
             allow_containers,
+            allow_volumes,
             secrets,
             catalogs,
             catalog_files,
+            default_catalog,
         } => {
             init_run_logging();
             let def = ows_dsl::from_file(&file).unwrap_or_else(|e| {
@@ -165,17 +179,21 @@ async fn main() {
 
             let policy = ows_core::RuntimePolicy {
                 allow_network,
+                allow_file_access: allow_files,
                 ..Default::default()
             };
             let mut builder = ows::Runtime::builder().with_policy(policy);
 
-            if allow_scripts || allow_containers {
+            if allow_scripts || allow_containers || allow_volumes {
                 let mut runner = ows::TokioProcessRunner::new();
                 if allow_scripts {
                     runner = runner.allow_scripts();
                 }
                 if allow_containers {
                     runner = runner.allow_containers();
+                }
+                if allow_volumes {
+                    runner = runner.allow_volumes();
                 }
                 builder = builder.with_process(std::sync::Arc::new(runner));
             }
@@ -194,6 +212,19 @@ async fn main() {
             }
             if !secret_map.is_empty() {
                 builder = builder.with_secrets(secret_map);
+            }
+
+            if let Some(location) = default_catalog {
+                let root = if location.contains("://") {
+                    location
+                } else {
+                    let path = std::fs::canonicalize(&location).unwrap_or_else(|e| {
+                        eprintln!("error: --default-catalog `{location}`: {e}");
+                        std::process::exit(1);
+                    });
+                    format!("file://{}", path.display())
+                };
+                builder = builder.with_default_catalog(root);
             }
 
             if catalog_files && catalogs.is_empty() {

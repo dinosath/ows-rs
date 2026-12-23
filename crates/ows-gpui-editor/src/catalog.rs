@@ -90,11 +90,15 @@ pub(crate) fn kind_definition(kind: &str, node: Option<&NodeType>) -> Value {
             "body": {"query": "query { __typename }", "variables": {}},
             "output": "content"
         }}),
-        "call-mcp" => json!({"call": "mcp", "with": {"endpoint": "", "tool": "", "arguments": {}}}),
+        "call-mcp" => json!({"call": "mcp", "with": {
+            "method": "tools/call",
+            "parameters": {"name": "", "arguments": {}},
+            "transport": {"http": {"endpoint": ""}}
+        }}),
         "call-a2a" => json!({"call": "a2a", "with": {
-            "endpoint": "",
             "method": "message/send",
-            "params": {"message": {"role": "user", "messageId": "1", "parts": [{"kind": "text", "text": ""}]}}
+            "server": "",
+            "parameters": {"message": {"role": "user", "messageId": "1", "parts": [{"kind": "text", "text": ""}]}}
         }}),
         "call-n8n" => json!({"call": "http", "with": {
             "method": "get",

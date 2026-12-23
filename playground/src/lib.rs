@@ -3,7 +3,6 @@
 
 mod examples;
 mod host;
-mod protocols;
 mod question;
 mod runner;
 
@@ -25,14 +24,10 @@ use ows_gpui_editor::{
     EditorAssets, EditorEvent, ValidationState, WorkflowEditor, WorkflowExample, WorkflowExecution,
     WorkflowExecutionRecord,
 };
-use ows_nodes::Session;
 use question::QuestionDialog;
-use runner::{
-    Services, elapsed_ms, fetch_text, normalize_import, now_ms, run_client_workflow, validate_ows,
-};
+use runner::{Engine, elapsed_ms, fetch_text, normalize_import, now_ms, validate_ows};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::rc::Rc;
 
 /// The fonts the editor is drawn with. They are bundled so the web app looks the same everywhere.
 fn bundled_fonts() -> Vec<Cow<'static, [u8]>> {
@@ -64,8 +59,7 @@ pub struct Playground {
     input: Option<InputDialog>,
     /// What a running workflow is asking for.
     question: Option<QuestionDialog>,
-    session: Rc<Session>,
-    host: Rc<PlaygroundHost>,
+    engine: Engine,
     /// Holds the keyboard for a dialog that has no text field.
     dialog_focus: FocusHandle,
     /// Where the keyboard was before a dialog opened, to go back to when it closes.
@@ -119,6 +113,7 @@ impl Playground {
             editor.set_definition(STARTER_WORKFLOW.to_owned(), window, cx);
             editor.set_validation(validation.clone(), cx);
             editor.set_examples(examples(), cx);
+            editor.enable_send(cx);
         });
         let subscription = cx.subscribe_in(
             &editor,
@@ -140,8 +135,7 @@ impl Playground {
         .detach();
         Self {
             question: None,
-            session: Rc::new(host::session()),
-            host: Rc::new(host),
+            engine: Engine::new(host),
             editor,
             definition: STARTER_WORKFLOW.to_owned(),
             validation,
@@ -175,6 +169,11 @@ impl Playground {
             EditorEvent::ConfigureInput => self.open_input(window, cx),
             EditorEvent::SelectExample(id) => self.select_example(id, window, cx),
             EditorEvent::Announce(message) => announce(message),
+            EditorEvent::SendRequest {
+                node,
+                request,
+                input,
+            } => self.send_request(node.clone(), request.clone(), input.clone(), cx),
             EditorEvent::ListenDatabaseEvent(_) => {
                 self.set_notice(
                     Some("Database events are not connected in this static playground.".to_owned()),
@@ -217,6 +216,36 @@ impl Playground {
         }
     }
 
+    /// Sends the request of one node, for the response pane of its settings.
+    fn send_request(
+        &mut self,
+        node: String,
+        request: Value,
+        input: Option<Value>,
+        cx: &mut Context<Self>,
+    ) {
+        let input = match input {
+            Some(input) => Ok(input),
+            None => serde_json::from_str(&self.run_input),
+        };
+        let sent = input.map(|input| self.engine.send(request, input));
+        cx.spawn(async move |this, cx| {
+            let exchange = match sent {
+                Ok(sent) => sent.await,
+                Err(error) => ows_gpui_editor::HttpExchange {
+                    error: Some(format!("Run input must be valid JSON: {error}")),
+                    ..Default::default()
+                },
+            };
+            this.update(cx, |this, cx| {
+                this.editor
+                    .update(cx, |editor, cx| editor.set_response(node, exchange, cx));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Runs the definition with the saved input. The run shows in the logs as soon as it starts,
     /// and its steps and result replace that when it ends.
     fn execute(&mut self, cx: &mut Context<Self>) {
@@ -252,19 +281,14 @@ impl Playground {
             steps: Vec::new(),
         };
         self.push_execution(cx);
-        let session = self.session.clone();
-        let host = self.host.clone();
+        let running = self.engine.run(source, input.clone());
         cx.spawn(async move |this, cx| {
-            let services = Services {
-                session: &session,
-                host: host.as_ref(),
-                depth: 0,
+            let outcome = running.await;
+            let steps = outcome.steps;
+            let (status, output, error) = match outcome.result {
+                Ok(output) => ("succeeded".to_owned(), Some(output), None),
+                Err(error) => ("failed".to_owned(), None, Some(error)),
             };
-            let (status, output, error, steps) =
-                match run_client_workflow(&source, input.clone(), services).await {
-                    Ok((output, steps)) => ("succeeded".to_owned(), Some(output), None, steps),
-                    Err(error) => ("failed".to_owned(), None, Some(error), Vec::new()),
-                };
             let duration_ms = elapsed_ms(started);
             let output_json = output
                 .as_ref()

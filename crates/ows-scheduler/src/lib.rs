@@ -22,7 +22,12 @@ impl Scheduler for NoopScheduler {
         &self,
         execution: ScheduledExecution,
     ) -> Result<ScheduledHandle, WorkflowError> {
-        let id = format!("{:?}-{}", execution.trigger, std::process::id());
+        // A page has no process id, and asking for one panics there.
+        #[cfg(not(target_family = "wasm"))]
+        let process = std::process::id();
+        #[cfg(target_family = "wasm")]
+        let process = 0;
+        let id = format!("{:?}-{process}", execution.trigger);
         Ok(ScheduledHandle::new(id, || {}))
     }
 }

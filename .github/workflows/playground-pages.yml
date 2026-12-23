@@ -5,10 +5,10 @@ on:
     branches: [main]
     paths:
       - "playground/**"
-      - "crates/ows-dsl/**"
-      - "crates/ows-expressions/**"
-      - "crates/ows-gpui-editor/**"
-      - "crates/ows-nodes/**"
+      - "crates/**"
+      - "vendor/**"
+      - "examples/workflows/**"
+      - ".cargo/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"

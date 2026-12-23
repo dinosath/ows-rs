@@ -15,6 +15,7 @@ mod catalog;
 pub use catalog::core_node_workflows;
 mod document;
 mod forms;
+mod http;
 mod keyboard;
 mod logs;
 mod panels;
@@ -23,6 +24,7 @@ mod params;
 mod theme;
 
 pub use assets::EditorAssets;
+pub use http::HttpExchange;
 pub(crate) use keyboard::pressable;
 pub use keyboard::tab_through;
 pub use theme::apply_theme;
@@ -115,6 +117,15 @@ pub enum EditorEvent {
     ListenDatabaseEvent(String),
     /// Something to read out, for hosts without a screen reader interface of their own.
     Announce(String),
+    /// Send the request of an HTTP node, for a host that called [`WorkflowEditor::enable_send`].
+    /// `request` is the task's `with` object with its expressions still in it, to be filled from
+    /// `input` or, without one, from the workflow input. Answer with
+    /// [`WorkflowEditor::set_response`].
+    SendRequest {
+        node: String,
+        request: serde_json::Value,
+        input: Option<serde_json::Value>,
+    },
 }
 
 pub(crate) const TOP_BAR_HEIGHT: f64 = 48.0;
@@ -189,9 +200,14 @@ pub(crate) enum FieldKind {
     /// JSON, saved once it parses.
     Json,
     /// `name: value` lines, all texts.
-    Pairs,
     /// `name: value` lines for the keys without a field of their own, which are listed.
     Extra(&'static [&'static str]),
+    /// A setting that is taken out of the task when its field is emptied, with the objects
+    /// left empty below the first `keep` steps of its pointer. `json` as for [`Self::Json`].
+    Optional {
+        keep: usize,
+        json: bool,
+    },
 }
 
 /// The canvas as it is drawn: the parsed definition, its nodes and where they sit.
@@ -214,6 +230,10 @@ pub struct WorkflowEditor {
     pub(crate) focus: FocusHandle,
     pub(crate) form_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
     pub(crate) form_areas: HashMap<String, (Entity<TextareaState>, Subscription)>,
+    /// Settings the generic form leaves out while it is drawn, as they have fields of their own.
+    pub(crate) drawn_elsewhere: Vec<String>,
+    /// The HTTP request shown in a node's settings, and the responses to it.
+    pub(crate) http: http::HttpView,
     pub(crate) settings_sync: bool,
     /// Whether the settings panel shows its advanced part.
     pub(crate) advanced_open: bool,
@@ -329,6 +349,8 @@ impl WorkflowEditor {
             focus: cx.focus_handle(),
             form_inputs: HashMap::new(),
             form_areas: HashMap::new(),
+            drawn_elsewhere: Vec::new(),
+            http: http::HttpView::new(window, cx),
             settings_sync: false,
             advanced_open: false,
             focus_search: false,
@@ -396,6 +418,7 @@ impl WorkflowEditor {
         self.selected_connection = None;
         self.text_error = None;
         self.edit_error = None;
+        self.http.reset();
         cx.notify();
     }
 

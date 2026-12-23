@@ -31,6 +31,28 @@ fn at<'a>(values: &'a Value, key: &str) -> Option<&'a Value> {
     values.pointer(&format!("/{key}"))
 }
 
+/// Sets the setting at the path `key`, adding the objects on the way.
+fn set(values: &mut Value, key: &str, value: Value) {
+    let (name, rest) = key
+        .split_once('/')
+        .map_or((key, None), |(a, b)| (a, Some(b)));
+    let Some(object) = values.as_object_mut() else {
+        return;
+    };
+    match rest {
+        None => {
+            object.insert(name.to_owned(), value);
+        }
+        Some(rest) => set(
+            object
+                .entry(name)
+                .or_insert_with(|| Value::Object(Map::new())),
+            rest,
+            value,
+        ),
+    }
+}
+
 /// An object as `name: value` lines, leaving out the keys that have their own field. With
 /// `typed`, a text that reads as JSON is quoted, so that reading it back keeps it a text.
 fn lines_of(held: Option<&Value>, kept: &[&str], typed: bool) -> String {
@@ -141,12 +163,21 @@ impl WorkflowEditor {
             (format!("{base}/{}", param.key), at(values, param.key))
         };
         let text = shown(held);
+        // How many steps of the pointer stay when an optional setting is emptied.
+        let keep = base.matches('/').count();
+        let written = |kind, json| {
+            if param.optional {
+                FieldKind::Optional { keep, json }
+            } else {
+                kind
+            }
+        };
         let control: AnyElement = match param.control {
             Control::Text | Control::Number => {
                 let kind = if matches!(param.control, Control::Number) {
                     FieldKind::Loose
                 } else {
-                    FieldKind::Text
+                    written(FieldKind::Text, false)
                 };
                 let input = self.form_input(target, &pointer, text, kind, window, cx);
                 Input::new(&input)
@@ -162,7 +193,8 @@ impl WorkflowEditor {
             }
             Control::Area | Control::Code => {
                 let code = matches!(param.control, Control::Code);
-                let area = self.form_area(target, &pointer, text, FieldKind::Text, window, cx);
+                let kind = written(FieldKind::Text, false);
+                let area = self.form_area(target, &pointer, text, kind, window, cx);
                 div()
                     .w_full()
                     .when(code, |field| field.font_family("JetBrains Mono"))
@@ -193,11 +225,8 @@ impl WorkflowEditor {
                     ))
                     .into_any_element()
             }
-            Control::Pairs | Control::Extra(_) => {
-                let (kind, written) = match param.control {
-                    Control::Extra(kept) => (FieldKind::Extra(kept), lines_of(held, kept, true)),
-                    _ => (FieldKind::Pairs, lines_of(held, &[], false)),
-                };
+            Control::Extra(kept) => {
+                let (kind, written) = (FieldKind::Extra(kept), lines_of(held, kept, true));
                 let area = self.form_area(target, &pointer, written, kind, window, cx);
                 div()
                     .w_full()
@@ -213,7 +242,12 @@ impl WorkflowEditor {
                     Some(Value::String(text)) => text.clone(),
                     Some(value) => serde_json::to_string_pretty(value).unwrap_or_default(),
                 };
-                let area = self.form_area(target, &pointer, written, FieldKind::Json, window, cx);
+                let kind = if param.optional {
+                    FieldKind::Optional { keep, json: true }
+                } else {
+                    FieldKind::Json
+                };
+                let area = self.form_area(target, &pointer, written, kind, window, cx);
                 let typed = area.read(cx).value().trim().to_owned();
                 let invalid = !typed.is_empty() && serde_json::from_str::<Value>(&typed).is_err();
                 div()
@@ -265,7 +299,7 @@ impl WorkflowEditor {
                                 } else {
                                     Value::Object(Map::new())
                                 };
-                                next[param.key] = json!(value);
+                                set(&mut next, param.key, json!(value));
                                 settle(params, &mut next);
                                 // The other settings keep their inputs: only choices changed.
                                 this.apply_form_value(&target, &base, next, window, cx);
@@ -396,15 +430,6 @@ mod tests {
             crate::forms::read_lines(&written, true),
             json!({"channel": "#general", "id": "7", "limit": 7})
         );
-    }
-
-    #[test]
-    fn an_http_method_in_capitals_is_kept() {
-        let params = params::for_call(&json!({"call": "http", "with": {}})).unwrap();
-        let mut values = json!({"method": "POST", "output": "raw"});
-        settle(params, &mut values);
-        assert_eq!(values["method"], "POST");
-        assert!(visible(&params[4], params, &values), "a POST has a body");
     }
 
     #[test]

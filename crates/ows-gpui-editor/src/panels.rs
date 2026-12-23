@@ -684,8 +684,39 @@ impl WorkflowEditor {
             }),
         ));
 
+        // An HTTP call is laid out as a request and its response, in a larger dialog.
+        let http = trigger
+            .is_none()
+            .then_some(selected)
+            .flatten()
+            .and_then(|index| Some((index, task_definition(&layout.tasks[index])?)))
+            .filter(|(_, definition)| definition["call"] == "http");
+        let viewport = window.viewport_size();
+        let (viewport_width, viewport_height) =
+            (f32::from(viewport.width), f32::from(viewport.height));
+        let http_width = (viewport_width - 48.0).min(1120.0);
+
         let mut body = div().flex().flex_col().gap_4().p_4();
-        if let Some((index, trigger)) = trigger {
+        if let Some((index, definition)) = &http {
+            let name = task_name(&layout.tasks[*index]).unwrap_or_default();
+            if self.node_name.read(cx).value().as_ref() != name.as_str() {
+                self.node_name
+                    .update(cx, |state, cx| state.set_value(name.clone(), window, cx));
+            }
+            let advanced = self.render_advanced(*index, layout.tasks.len(), definition, window, cx);
+            let request =
+                self.render_http(&name, definition, http_width >= 860.0, advanced, window, cx);
+            body = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(div().px_4().pt_3().child(labelled(
+                    "Node name",
+                    Input::new(&self.node_name).aria_label("Node name"),
+                )))
+                .child(request);
+        } else if let Some((index, trigger)) = trigger {
             if trigger["type"].as_str() == Some("database") {
                 body = body.child(self.render_trigger_settings(index, &trigger, window, cx));
             }
@@ -716,6 +747,26 @@ impl WorkflowEditor {
                 }
                 None => self.render_task_form(&name, &kind, &definition, window, cx),
             });
+            if let Some((title, base, params)) = crate::params::extras(&definition) {
+                let values = definition
+                    .pointer(base)
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let target = FormTarget::Task(name.clone());
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_sm()
+                                .child(title),
+                        )
+                        .child(self.param_fields(&target, base, params, &values, window, cx)),
+                );
+            }
             body = body.child(self.render_advanced(
                 index,
                 layout.tasks.len(),
@@ -732,14 +783,38 @@ impl WorkflowEditor {
             );
         }
         if let Some(message) = self.edit_error.clone() {
-            body = body.child(div().text_sm().text_color(color(DANGER)).child(message));
+            body = body.child(
+                div()
+                    .px_4()
+                    .pb_2()
+                    .text_sm()
+                    .text_color(color(DANGER))
+                    .child(message),
+            );
         }
 
         let dialog_name = format!("{heading} settings");
+        let is_http = http.is_some();
         overlay().child(
             div()
-                .w(px(560.))
-                .max_h(px(760.))
+                .map(|card| {
+                    if is_http {
+                        card.w(px(http_width))
+                            .h(px((viewport_height - 48.0).min(760.0)))
+                    } else {
+                        card.w(px(560.)).max_h(px(760.))
+                    }
+                })
+                .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                    let key = &event.keystroke;
+                    if is_http
+                        && key.key == "enter"
+                        && (key.modifiers.control || key.modifiers.platform)
+                    {
+                        cx.stop_propagation();
+                        this.send_request(cx);
+                    }
+                }))
                 .flex()
                 .flex_col()
                 .overflow_hidden()
@@ -781,14 +856,21 @@ impl WorkflowEditor {
                         )
                         .child(header_actions),
                 )
-                .child(
-                    div()
-                        .id("settings-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .child(body),
-                ),
+                .map(|card| {
+                    // The request view scrolls its own columns.
+                    if is_http {
+                        card.child(body)
+                    } else {
+                        card.child(
+                            div()
+                                .id("settings-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scrollbar()
+                                .child(body),
+                        )
+                    }
+                }),
         )
     }
 
@@ -897,6 +979,16 @@ impl WorkflowEditor {
         } else {
             "Task options"
         };
+        // What has a field of its own below is not drawn a second time here. It stays in the
+        // values, because these fields write whole objects back.
+        self.drawn_elsewhere = crate::params::extras(definition)
+            .into_iter()
+            .flat_map(|(_, base, params)| {
+                params
+                    .iter()
+                    .map(move |param| format!("{base}/{}", param.key))
+            })
+            .collect();
         column = column.child(
             div()
                 .flex()
@@ -924,6 +1016,7 @@ impl WorkflowEditor {
                 ),
         );
 
+        self.drawn_elsewhere.clear();
         column.into_any_element()
     }
 

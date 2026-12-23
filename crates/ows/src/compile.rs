@@ -48,13 +48,32 @@ pub fn compile(def: &WorkflowDefinition) -> Result<CompiledWorkflow, WorkflowErr
         None => EvalConfig::default(),
     };
 
-    let timeout = resolve_workflow_timeout(&def.timeout, components.as_ref())?;
+    let timeout_expression = timeout_expression(def.timeout.as_ref(), components.as_ref());
+    let timeout = match timeout_expression {
+        Some(_) => None,
+        None => resolve_timeout(def.timeout.as_ref(), components.as_ref())?,
+    };
 
     let tasks = compile_scope(&def.do_, "/do", components.as_ref())?;
 
-    let schedule = def.schedule.as_ref().map(|s| CompiledSchedule {
-        trigger: build_schedule_trigger(s),
-    });
+    let schedule = def
+        .schedule
+        .as_ref()
+        .map(|s| {
+            if s.read.is_some() && s.on.is_none() {
+                return Err(runtime_err("semantic", "schedule `read` needs `on`".into()));
+            }
+            Ok(CompiledSchedule {
+                expression: s
+                    .every
+                    .as_ref()
+                    .or(s.after.as_ref())
+                    .and_then(duration_expression),
+                trigger: build_schedule_trigger(s)?,
+                read: s.read.clone().unwrap_or_else(|| "data".to_string()),
+            })
+        })
+        .transpose()?;
 
     let extensions = compile_extensions(components.as_ref())?;
 
@@ -72,6 +91,7 @@ pub fn compile(def: &WorkflowDefinition) -> Result<CompiledWorkflow, WorkflowErr
         input: compile_data(def.input.as_ref()),
         output: compile_output(def.output.as_ref()),
         timeout,
+        timeout_expression,
         evaluate: eval,
         secrets,
         components,
@@ -197,6 +217,24 @@ fn task_list_to_map(
     map
 }
 
+/// Compiles the iterator of a `listen` task or an AsyncAPI subscription.
+pub(crate) fn compile_foreach(
+    foreach: &dsl_models::SubscriptionIteratorDefinition,
+    reference: &str,
+    components: Option<&dsl_models::ComponentDefinitionCollection>,
+) -> Result<ListenForeachDef, WorkflowError> {
+    Ok(ListenForeachDef {
+        item: foreach.item.clone().unwrap_or_else(|| "item".to_string()),
+        at: foreach.at.clone(),
+        body: match &foreach.do_ {
+            Some(scope) => compile_scope(scope, &format!("{reference}/do"), components)?,
+            None => Vec::new(),
+        },
+        output: compile_output(foreach.output.as_ref()),
+        export: compile_export(foreach.export.as_ref()),
+    })
+}
+
 /// Compiles an ordered scope of tasks.
 pub fn compile_scope(
     map: &dsl_models::Map<String, TaskDefinition>,
@@ -213,7 +251,7 @@ pub fn compile_scope(
     Ok(out)
 }
 
-fn compile_task(
+pub(crate) fn compile_task(
     name: &str,
     reference: &str,
     task: &TaskDefinition,
@@ -231,7 +269,11 @@ fn compile_task(
         input: compile_data(fields.input.as_ref()),
         output: compile_output(fields.output.as_ref()),
         export: compile_export(fields.export.as_ref()),
-        timeout: resolve_timeout(fields.timeout.as_ref(), components)?,
+        timeout: match timeout_expression(fields.timeout.as_ref(), components) {
+            Some(_) => None,
+            None => resolve_timeout(fields.timeout.as_ref(), components)?,
+        },
+        timeout_expression: timeout_expression(fields.timeout.as_ref(), components),
         then: fields.then.clone(),
         metadata: fields.metadata.clone(),
         descriptor,
@@ -304,7 +346,7 @@ fn compile_kind(
                         )?),
                         None => None,
                     },
-                    then: None,
+                    then: catch.then.clone(),
                 },
             }))
         }
@@ -312,19 +354,11 @@ fn compile_kind(
             event: t.emit.event.with.clone(),
         })),
         TaskDefinition::Listen(t) => {
-            let foreach = match &t.foreach {
-                Some(f) => Some(ListenForeachDef {
-                    item: f.item.clone().unwrap_or_else(|| "item".to_string()),
-                    at: f.at.clone(),
-                    body: match &f.do_ {
-                        Some(scope) => {
-                            compile_scope(scope, &format!("{reference}/foreach/do"), components)?
-                        }
-                        None => Vec::new(),
-                    },
-                }),
-                None => None,
-            };
+            let foreach = t
+                .foreach
+                .as_ref()
+                .map(|f| compile_foreach(f, &format!("{reference}/foreach"), components))
+                .transpose()?;
             Ok(CompiledTaskKind::Listen(ListenDef {
                 to: compile_listen_to(&t.listen.to),
                 read: t.listen.read.clone(),
@@ -348,10 +382,17 @@ fn compile_kind(
         })),
         TaskDefinition::Run(t) => compile_run(&t.run),
         TaskDefinition::Wait(t) => {
+            if let Some(expression) = duration_expression(&t.wait) {
+                return Ok(CompiledTaskKind::Wait(WaitDef {
+                    duration: Duration::ZERO,
+                    expression: Some(expression),
+                }));
+            }
             let dur = resolve_duration(&t.wait)
                 .map_err(|msg| runtime_err("semantic", format!("wait: {msg}")))?;
             Ok(CompiledTaskKind::Wait(WaitDef {
                 duration: dur.unwrap_or_default(),
+                expression: None,
             }))
         }
     }
@@ -404,9 +445,28 @@ fn compile_listen_to(s: &dsl_models::EventConsumptionStrategyDefinition) -> List
     }
 }
 
+/// A map's entries in a stable order.
+fn sorted<K: Ord, V>(map: Option<std::collections::HashMap<K, V>>) -> Vec<(K, V)> {
+    let mut entries: Vec<_> = map.into_iter().flatten().collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
 fn compile_run(run: &dsl_models::ProcessTypeDefinition) -> Result<CompiledTaskKind, WorkflowError> {
     let await_ = run.await_.unwrap_or(true);
-    let return_ = RunReturn::Stdout;
+    let return_ = match run.return_.as_deref() {
+        None | Some("stdout") => RunReturn::Stdout,
+        Some("stderr") => RunReturn::Stderr,
+        Some("code") => RunReturn::Code,
+        Some("all") => RunReturn::All,
+        Some("none") => RunReturn::None,
+        Some(other) => {
+            return Err(runtime_err(
+                "semantic",
+                format!("run `return` cannot be `{other}`"),
+            ))
+        }
+    };
     let process = if let Some(c) = &run.container {
         RunProcess::Container(RunContainer {
             image: c.image.clone(),
@@ -414,13 +474,40 @@ fn compile_run(run: &dsl_models::ProcessTypeDefinition) -> Result<CompiledTaskKi
             arguments: c.arguments.clone().unwrap_or_default(),
             environment: c.environment.clone().unwrap_or_default(),
             stdin: c.stdin.clone(),
+            lifetime: c
+                .lifetime
+                .as_ref()
+                .map(|lifetime| {
+                    let after = later(lifetime.after.as_ref(), &mut None)?;
+                    Ok::<_, WorkflowError>((lifetime.cleanup.clone(), after))
+                })
+                .transpose()?,
+            after_expression: c
+                .lifetime
+                .as_ref()
+                .and_then(|lifetime| lifetime.after.as_ref())
+                .and_then(duration_expression),
+            pull_policy: c.pull_policy.clone(),
             name: c.name.clone(),
+            ports: sorted(c.ports.clone()),
+            volumes: sorted(c.volumes.clone()),
         })
     } else if let Some(s) = &run.script {
         RunProcess::Script(RunScript {
             language: s.language.clone(),
             code: s.code.clone().unwrap_or_default(),
-            arguments: s.arguments.clone().unwrap_or_default(),
+            source: s
+                .source
+                .as_ref()
+                .and_then(|source| serde_json::to_value(source).ok()),
+            arguments: match &s.arguments {
+                Some(dsl_models::OneOfArgumentsOrVariables::Arguments(list)) => list.clone(),
+                _ => Vec::new(),
+            },
+            variables: match &s.arguments {
+                Some(dsl_models::OneOfArgumentsOrVariables::Variables(map)) => map.clone(),
+                _ => Default::default(),
+            },
             environment: s.environment.clone().unwrap_or_default(),
             stdin: s.stdin.clone(),
         })
@@ -429,7 +516,8 @@ fn compile_run(run: &dsl_models::ProcessTypeDefinition) -> Result<CompiledTaskKi
             command: s.command.clone(),
             arguments: s.arguments.clone().unwrap_or_default(),
             environment: s.environment.clone().unwrap_or_default(),
-            stdin: None,
+            stdin: s.stdin.clone(),
+            directory: s.directory.clone(),
         })
     } else if let Some(w) = &run.workflow {
         RunProcess::Workflow(RunWorkflow {
@@ -524,13 +612,6 @@ fn resolve_timeout(
     }
 }
 
-fn resolve_workflow_timeout(
-    timeout: &Option<dsl_models::OneOfTimeoutDefinitionOrReference>,
-    components: Option<&dsl_models::ComponentDefinitionCollection>,
-) -> Result<Option<Duration>, WorkflowError> {
-    resolve_timeout(timeout.as_ref(), components)
-}
-
 fn resolve_retry(
     retry: Option<&dsl_models::OneOfRetryPolicyDefinitionOrReference>,
     components: Option<&dsl_models::ComponentDefinitionCollection>,
@@ -553,16 +634,17 @@ fn resolve_retry(
         _ => Backoff::Constant,
     };
 
-    let delay = policy
-        .delay
-        .as_ref()
-        .map(|d| Duration::from_millis(d.total_milliseconds()));
-    let jitter = policy.jitter.as_ref().map(|j| {
-        (
-            Duration::from_millis(j.from.total_milliseconds()),
-            Duration::from_millis(j.to.total_milliseconds()),
-        )
-    });
+    let mut expressions = RetryExpressions::default();
+    let delay = later(policy.delay.as_ref(), &mut expressions.delay)?;
+    let jitter = match &policy.jitter {
+        Some(jitter) => Some((
+            later(Some(&jitter.from), &mut expressions.jitter_from)?.unwrap_or_default(),
+            later(Some(&jitter.to), &mut expressions.jitter_to)?.unwrap_or_default(),
+        )),
+        None => None,
+    };
+    let limit = policy.limit.as_ref();
+    let attempt = limit.and_then(|limit| limit.attempt.as_ref());
 
     Ok(Some(RetryPolicyDef {
         when: policy.when.clone(),
@@ -570,31 +652,76 @@ fn resolve_retry(
         delay,
         backoff,
         jitter,
-        attempt_count: policy
-            .limit
-            .as_ref()
-            .and_then(|l| l.attempt.as_ref())
-            .and_then(|a| a.count.map(|c| c as usize)),
-        attempt_duration: policy
-            .limit
-            .as_ref()
-            .and_then(|l| l.attempt.as_ref())
-            .and_then(|a| a.duration.as_ref())
-            .map(|d| Duration::from_millis(d.total_milliseconds())),
-        retry_duration: policy
-            .limit
-            .as_ref()
-            .and_then(|l| l.duration.as_ref())
-            .map(|d| Duration::from_millis(d.total_milliseconds())),
+        attempt_count: attempt.and_then(|attempt| attempt.count.map(|count| count as usize)),
+        attempt_duration: later(
+            attempt.and_then(|attempt| attempt.duration.as_ref()),
+            &mut expressions.attempt_duration,
+        )?,
+        retry_duration: later(
+            limit.and_then(|limit| limit.duration.as_ref()),
+            &mut expressions.retry_duration,
+        )?,
+        expressions,
     }))
 }
 
-fn build_schedule_trigger(s: &dsl_models::WorkflowScheduleDefinition) -> ows_core::ScheduleTrigger {
+/// A duration that is either known now or kept as an expression for later.
+fn later(
+    duration: Option<&dsl_models::OneOfDurationOrIso8601Expression>,
+    expression: &mut Option<String>,
+) -> Result<Option<Duration>, WorkflowError> {
+    let Some(duration) = duration else {
+        return Ok(None);
+    };
+    *expression = duration_expression(duration);
+    if expression.is_some() {
+        return Ok(None);
+    }
+    fixed_duration(duration).map(Some)
+}
+
+/// The text of a duration that is a runtime expression.
+fn duration_expression(duration: &dsl_models::OneOfDurationOrIso8601Expression) -> Option<String> {
+    match duration {
+        dsl_models::OneOfDurationOrIso8601Expression::Iso8601Expression(text)
+            if text.trim_start().starts_with("${") =>
+        {
+            Some(text.clone())
+        }
+        _ => None,
+    }
+}
+
+fn timeout_expression(
+    timeout: Option<&dsl_models::OneOfTimeoutDefinitionOrReference>,
+    components: Option<&dsl_models::ComponentDefinitionCollection>,
+) -> Option<String> {
+    let after = match timeout? {
+        dsl_models::OneOfTimeoutDefinitionOrReference::Timeout(t) => &t.after,
+        dsl_models::OneOfTimeoutDefinitionOrReference::Reference(name) => {
+            &components?.timeouts.as_ref()?.get(name)?.after
+        }
+    };
+    duration_expression(after)
+}
+
+/// A duration written out in the definition.
+fn fixed_duration(
+    duration: &dsl_models::OneOfDurationOrIso8601Expression,
+) -> Result<Duration, WorkflowError> {
+    resolve_duration(duration)
+        .map(Option::unwrap_or_default)
+        .map_err(|message| runtime_err("semantic", message))
+}
+
+fn build_schedule_trigger(
+    s: &dsl_models::WorkflowScheduleDefinition,
+) -> Result<ows_core::ScheduleTrigger, WorkflowError> {
     use ows_core::ScheduleTrigger;
-    if let Some(every) = &s.every {
-        ScheduleTrigger::Every(Duration::from_millis(every.total_milliseconds()))
+    Ok(if let Some(every) = &s.every {
+        ScheduleTrigger::Every(later(Some(every), &mut None)?.unwrap_or_default())
     } else if let Some(after) = &s.after {
-        ScheduleTrigger::After(Duration::from_millis(after.total_milliseconds()))
+        ScheduleTrigger::After(later(Some(after), &mut None)?.unwrap_or_default())
     } else if let Some(cron) = &s.cron {
         ScheduleTrigger::Cron(cron.clone())
     } else {
@@ -639,7 +766,7 @@ fn build_schedule_trigger(s: &dsl_models::WorkflowScheduleDefinition) -> ows_cor
                 })
                 .unwrap_or_default();
         ScheduleTrigger::OnEvents(events)
-    }
+    })
 }
 
 fn task_to_value(task: &TaskDefinition) -> serde_json::Value {

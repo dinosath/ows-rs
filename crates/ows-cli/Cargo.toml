@@ -21,4 +21,4 @@ tokio = { workspace = true }
 tracing-subscriber = { workspace = true }
 ows-core = { path = "../ows-core" }
 ows-dsl = { path = "../ows-dsl" }
-ows = { path = "../ows", features = ["http", "validation"] }
+ows = { path = "../ows", features = ["http", "validation", "js"] }

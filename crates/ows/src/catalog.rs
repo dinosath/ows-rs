@@ -94,10 +94,12 @@ impl CatalogResolver for StaticCatalogResolver {
         &self,
         endpoint: &str,
     ) -> Result<ComponentDefinitionCollection, WorkflowError> {
-        self.catalogs
-            .get(endpoint)
-            .cloned()
-            .ok_or_else(|| catalog_error(format!("no static catalog registered for `{endpoint}`")))
+        crate::platform::local(async move {
+            self.catalogs.get(endpoint).cloned().ok_or_else(|| {
+                catalog_error(format!("no static catalog registered for `{endpoint}`"))
+            })
+        })
+        .await
     }
 }
 
@@ -111,10 +113,13 @@ impl CatalogResolver for FileCatalogResolver {
         &self,
         endpoint: &str,
     ) -> Result<ComponentDefinitionCollection, WorkflowError> {
-        let path = endpoint.strip_prefix("file://").unwrap_or(endpoint);
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| catalog_error(format!("failed to read catalog `{endpoint}`: {e}")))?;
-        parse_catalog_document(&text)
+        crate::platform::local(async move {
+            let path = endpoint.strip_prefix("file://").unwrap_or(endpoint);
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| catalog_error(format!("failed to read catalog `{endpoint}`: {e}")))?;
+            parse_catalog_document(&text)
+        })
+        .await
     }
 }
 
@@ -153,23 +158,24 @@ impl CatalogResolver for HttpCatalogResolver {
         &self,
         endpoint: &str,
     ) -> Result<ComponentDefinitionCollection, WorkflowError> {
-        let response = self
-            .client
-            .get(endpoint)
-            .send()
-            .await
-            .map_err(|e| catalog_error(format!("failed to fetch catalog `{endpoint}`: {e}")))?;
-        let status = response.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(catalog_error(format!(
-                "catalog `{endpoint}` returned status {status}"
-            )));
-        }
-        let text = response
-            .text()
-            .await
-            .map_err(|e| catalog_error(format!("failed to read catalog `{endpoint}`: {e}")))?;
-        parse_catalog_document(&text)
+        crate::platform::local(async move {
+            let response =
+                self.client.get(endpoint).send().await.map_err(|e| {
+                    catalog_error(format!("failed to fetch catalog `{endpoint}`: {e}"))
+                })?;
+            let status = response.status().as_u16();
+            if !(200..300).contains(&status) {
+                return Err(catalog_error(format!(
+                    "catalog `{endpoint}` returned status {status}"
+                )));
+            }
+            let text = response
+                .text()
+                .await
+                .map_err(|e| catalog_error(format!("failed to read catalog `{endpoint}`: {e}")))?;
+            parse_catalog_document(&text)
+        })
+        .await
     }
 }
 

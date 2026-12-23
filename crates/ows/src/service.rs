@@ -2,7 +2,7 @@
 //! function, and no-op adapters.
 
 use std::collections::HashMap;
-#[cfg(feature = "http")]
+#[cfg(any(feature = "http", feature = "grpc-native"))]
 use std::sync::Arc;
 
 #[cfg(feature = "http")]
@@ -17,7 +17,7 @@ use serde_json::Value;
 #[cfg(feature = "http")]
 use serde_json::{json, Map};
 
-#[cfg(feature = "http")]
+#[cfg(any(feature = "http", feature = "grpc-native"))]
 use crate::runtime::RuntimeInner;
 
 /// A request to invoke a workflow function.
@@ -35,6 +35,19 @@ pub struct FunctionRequest<'a> {
 pub trait FunctionInvoker: Send + Sync {
     /// Invokes the function and returns its output.
     async fn invoke(&self, req: FunctionRequest<'_>) -> Result<Value, WorkflowError>;
+
+    /// Whether the function takes `with` as written, to evaluate its
+    /// expressions itself, such as one with parameters that are code.
+    fn evaluates_own_arguments(&self) -> bool {
+        false
+    }
+
+    /// Whether this is the built-in `asyncapi` caller, whose subscriptions the
+    /// engine reads itself to run `foreach` as messages arrive.
+    #[doc(hidden)]
+    fn streams_subscriptions(&self) -> bool {
+        false
+    }
 }
 
 /// The built-in OpenAPI function invoker.
@@ -52,7 +65,8 @@ pub struct OpenApiInvoker {
 impl OpenApiInvoker {
     /// Creates a new OpenAPI invoker.
     pub fn new(inner: Arc<RuntimeInner>) -> Self {
-        let client = reqwest::Client::builder().build().unwrap_or_default();
+        // Redirects are the workflow's to decide, as for `call: http`.
+        let client = http_client();
         Self { inner, client }
     }
 }
@@ -61,50 +75,51 @@ impl OpenApiInvoker {
 #[async_trait::async_trait]
 impl FunctionInvoker for OpenApiInvoker {
     async fn invoke(&self, req: FunctionRequest<'_>) -> Result<Value, WorkflowError> {
-        let args = &req.args;
+        crate::platform::local(async move {
+            let args = &req.args;
 
-        let document = args
-            .get("document")
-            .and_then(|d| d.get("endpoint"))
-            .ok_or_else(|| {
-                crate::error::semantic_error("openapi call requires a document endpoint")
-            })?
-            .clone();
-        let doc_uri = match &document {
-            Value::String(s) => s.clone(),
-            Value::Object(m) => m
-                .get("uri")
+            let document = args
+                .get("document")
+                .and_then(|d| d.get("endpoint"))
+                .ok_or_else(|| {
+                    crate::error::semantic_error("openapi call requires a document endpoint")
+                })?
+                .clone();
+            let doc_uri = match &document {
+                Value::String(s) => s.clone(),
+                Value::Object(m) => m
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        crate::error::semantic_error("openapi document endpoint requires a uri")
+                    })?
+                    .to_string(),
+                _ => {
+                    return Err(crate::error::semantic_error(
+                        "openapi document endpoint must be a string or object",
+                    ))
+                }
+            };
+
+            let operation_id = args
+                .get("operationId")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| {
-                    crate::error::semantic_error("openapi document endpoint requires a uri")
+                    crate::error::semantic_error("openapi call requires an operationId")
                 })?
-                .to_string(),
-            _ => {
-                return Err(crate::error::semantic_error(
-                    "openapi document endpoint must be a string or object",
-                ))
-            }
-        };
+                .to_string();
 
-        let operation_id = args
-            .get("operationId")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| crate::error::semantic_error("openapi call requires an operationId"))?
-            .to_string();
+            enforce_network_policy(&self.inner, &doc_uri)?;
 
-        enforce_network_policy(&self.inner, &doc_uri)?;
-
-        let spec: Value = self
-            .client
-            .get(&doc_uri)
-            .send()
-            .await
-            .map_err(|e| {
-                crate::error::communication_error(
-                    500,
-                    format!("failed to fetch openapi document: {e}"),
-                )
-            })?
+            let spec: Value = crate::auth::send(
+                &self.inner,
+                &self.client,
+                self.client.get(&doc_uri),
+                document.get("authentication"),
+                req.context,
+                "fetching the openapi document",
+            )
+            .await?
             .json()
             .await
             .map_err(|e| {
@@ -114,97 +129,108 @@ impl FunctionInvoker for OpenApiInvoker {
                 )
             })?;
 
-        // Find the operation by operationId.
-        let (method, path) = find_operation(&spec, &operation_id).ok_or_else(|| {
-            crate::error::semantic_error(format!(
-                "operationId `{operation_id}` not found in document"
-            ))
-        })?;
+            // Find the operation by operationId.
+            let (method, path) = find_operation(&spec, &operation_id).ok_or_else(|| {
+                crate::error::semantic_error(format!(
+                    "operationId `{operation_id}` not found in document"
+                ))
+            })?;
 
-        // Build the base URL from the spec server or the document origin.
-        let server_url = spec
-            .get("servers")
-            .and_then(|s| s.get(0))
-            .and_then(|s| s.get("url"))
-            .and_then(|u| u.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| doc_uri.clone());
-
-        // Resolve parameters.
-        let parameters = args
-            .get("parameters")
-            .cloned()
-            .unwrap_or(Value::Object(Map::new()));
-        let params_map = parameters.as_object().cloned().unwrap_or_default();
-        let interpolated = interpolate_params(&self.inner, &params_map, req.context)?;
-
-        // Split into path and query params.
-        let mut path_params: HashMap<String, String> = HashMap::new();
-        let mut query: Vec<(String, String)> = Vec::new();
-        for (k, v) in &interpolated {
-            let vstr = v
-                .as_str()
+            // Build the base URL from the spec server or the document origin.
+            let server_url = spec
+                .get("servers")
+                .and_then(|s| s.get(0))
+                .and_then(|s| s.get("url"))
+                .and_then(|u| u.as_str())
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| v.to_string());
-            if path.contains(&format!("{{{k}}}")) {
-                path_params.insert(k.clone(), vstr);
-            } else {
-                query.push((k.clone(), vstr));
+                .unwrap_or_else(|| doc_uri.clone());
+
+            // Resolve parameters.
+            let parameters = args
+                .get("parameters")
+                .cloned()
+                .unwrap_or(Value::Object(Map::new()));
+            let params_map = parameters.as_object().cloned().unwrap_or_default();
+            let interpolated = interpolate_params(&self.inner, &params_map, req.context)?;
+
+            // Split into path and query params.
+            let mut path_params: HashMap<String, String> = HashMap::new();
+            let mut query: Vec<(String, String)> = Vec::new();
+            for (k, v) in &interpolated {
+                let vstr = v
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| v.to_string());
+                if path.contains(&format!("{{{k}}}")) {
+                    path_params.insert(k.clone(), vstr);
+                } else {
+                    query.push((k.clone(), vstr));
+                }
             }
-        }
 
-        let mut url = server_url.trim_end_matches('/').to_string() + path.as_str();
-        for (k, v) in &path_params {
-            url = url.replace(&format!("{{{k}}}"), v);
-        }
-
-        let method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes())
-            .unwrap_or(reqwest::Method::GET);
-        let method_str = method.clone();
-
-        let mut rb = self.client.request(method, &url);
-        if !query.is_empty() {
-            rb = rb.query(&query);
-        }
-        let output = args
-            .get("output")
-            .and_then(|v| v.as_str())
-            .unwrap_or("content");
-
-        let response = rb.send().await.map_err(|e| {
-            crate::error::communication_error(500, format!("openapi call failed: {e}"))
-        })?;
-        let status = response.status().as_u16();
-        let headers: HashMap<String, String> = response
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-            .collect();
-        let content_type = headers.get("content-type").cloned().unwrap_or_default();
-        let bytes = response.bytes().await.map_err(|e| {
-            crate::error::communication_error(500, format!("failed to read response: {e}"))
-        })?;
-
-        if !(200..300).contains(&status) {
-            return Err(crate::error::communication_error(
-                status,
-                format!("openapi call returned status {status}"),
-            ));
-        }
-
-        let content = deserialize_body(&bytes, &content_type);
-        match output {
-            "response" => Ok(json!({
-                "request": { "method": method_str.as_str(), "uri": url, "headers": headers },
-                "headers": headers,
-                "statusCode": status,
-                "content": content.unwrap_or(Value::Null),
-            })),
-            "raw" => {
-                Ok(json!({ "content": base64::engine::general_purpose::STANDARD.encode(&bytes) }))
+            let mut url = server_url.trim_end_matches('/').to_string() + path.as_str();
+            for (k, v) in &path_params {
+                url = url.replace(&format!("{{{k}}}"), v);
             }
-            _ => Ok(content.unwrap_or(Value::Null)),
-        }
+
+            let method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes())
+                .unwrap_or(reqwest::Method::GET);
+            let method_str = method.clone();
+
+            let mut rb = self.client.request(method, &url);
+            if !query.is_empty() {
+                rb = rb.query(&query);
+            }
+            let output = args
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("content");
+
+            enforce_network_policy(&self.inner, &url)?;
+            let response = crate::auth::send(
+                &self.inner,
+                &self.client,
+                rb,
+                args.get("authentication"),
+                req.context,
+                "openapi call",
+            )
+            .await?;
+            let status = response.status().as_u16();
+            let headers: HashMap<String, String> = response
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+                .collect();
+            let content_type = headers.get("content-type").cloned().unwrap_or_default();
+            let bytes = response.bytes().await.map_err(|e| {
+                crate::error::communication_error(500, format!("failed to read response: {e}"))
+            })?;
+
+            let redirect = args.get("redirect").and_then(Value::as_bool) == Some(true);
+            let last = if redirect { 400 } else { 300 };
+            if !(200..last).contains(&status) {
+                return Err(crate::error::communication_error(
+                    status,
+                    format!("openapi call returned status {status}"),
+                ));
+            }
+
+            let content = deserialize_body(&bytes, &content_type);
+            match output {
+                "response" => Ok(json!({
+                    "request": { "method": method_str.as_str(), "uri": url, "headers": headers },
+                    "headers": headers,
+                    "statusCode": status,
+                    "content": content.unwrap_or(Value::Null),
+                })),
+                "raw" => Ok(Value::String(
+                    base64::engine::general_purpose::STANDARD.encode(&bytes),
+                )),
+                _ => Ok(content.unwrap_or(Value::Null)),
+            }
+        })
+        .await
     }
 }
 
@@ -221,7 +247,7 @@ fn interpolate_params(
     for (k, v) in params {
         let resolved = match v {
             Value::String(s) => inner
-                .expression
+                .engine()
                 .evaluate_interpolation(s, &ctx.input, &vars)
                 .map_err(|e| crate::error::expression_error(e.to_string()))?,
             other => other.clone(),
@@ -312,14 +338,21 @@ pub struct HttpServiceInvoker {
     client: reqwest::Client,
 }
 
+/// A client that leaves redirects to the workflow. A browser follows them
+/// itself and offers no say in it.
+#[cfg(feature = "http")]
+fn http_client() -> reqwest::Client {
+    let builder = reqwest::Client::builder();
+    #[cfg(not(target_family = "wasm"))]
+    let builder = builder.redirect(reqwest::redirect::Policy::none());
+    builder.build().unwrap_or_default()
+}
+
 #[cfg(feature = "http")]
 impl HttpServiceInvoker {
     /// Creates a new HTTP function invoker.
     pub fn new(inner: Arc<RuntimeInner>) -> Self {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default();
+        let client = http_client();
         Self { inner, client }
     }
 }
@@ -328,125 +361,151 @@ impl HttpServiceInvoker {
 #[async_trait::async_trait]
 impl FunctionInvoker for HttpServiceInvoker {
     async fn invoke(&self, req: FunctionRequest<'_>) -> Result<Value, WorkflowError> {
-        let args = &req.args;
+        crate::platform::local(async move {
+            let args = &req.args;
 
-        let method = args
-            .get("method")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| crate::error::semantic_error("http call requires a `method`"))?
-            .to_uppercase();
+            let method = args
+                .get("method")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| crate::error::semantic_error("http call requires a `method`"))?
+                .to_uppercase();
 
-        let endpoint = args
-            .get("endpoint")
-            .ok_or_else(|| crate::error::semantic_error("http call requires an `endpoint`"))?;
+            let endpoint = args
+                .get("endpoint")
+                .ok_or_else(|| crate::error::semantic_error("http call requires an `endpoint`"))?;
 
-        // Resolve endpoint URI.
-        let (uri, auth) = resolve_endpoint(endpoint, req.context, &self.inner)?;
+            // Resolve endpoint URI.
+            let (uri, auth) = resolve_endpoint(endpoint, req.context, &self.inner)?;
 
-        // Enforce network policy.
-        enforce_network_policy(&self.inner, &uri)?;
+            // Enforce network policy.
+            enforce_network_policy(&self.inner, &uri)?;
 
-        let mut headers = resolve_headers(args.get("headers"), req.context, &self.inner)?;
-        apply_auth(auth, &mut headers, req.context, &self.inner)?;
+            let headers = resolve_headers(args.get("headers"), req.context, &self.inner)?;
 
-        let body = resolve_body(args.get("body"), req.context, &self.inner)?;
-        let query = resolve_query(args.get("query"), req.context, &self.inner)?;
-        let output = args
-            .get("output")
-            .and_then(|v| v.as_str())
-            .unwrap_or("content");
-        let redirect = args
-            .get("redirect")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            let body = resolve_body(args.get("body"), req.context, &self.inner)?;
+            let query = resolve_query(args.get("query"), req.context, &self.inner)?;
+            let output = args
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("content");
+            let redirect = args
+                .get("redirect")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
-        // Build the request.
-        let mut rb = self.client.request(
-            reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET),
-            &uri,
-        );
+            // Build the request.
+            let mut rb = self.client.request(
+                reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET),
+                &uri,
+            );
 
-        for (k, v) in &headers {
-            rb = rb.header(k, v);
-        }
-        if let Some(q) = query {
-            rb = rb.query(&q);
-        }
-        let req_builder = if let Some(b) = body {
-            if is_json_content_type(&headers) {
-                rb.json(&b)
-            } else {
-                rb.body(serde_json::to_string(&b).unwrap_or_default())
+            for (k, v) in &headers {
+                rb = rb.header(k, v);
             }
-        } else {
-            rb
-        };
+            if let Some(q) = query {
+                rb = rb.query(&q);
+            }
+            let response = crate::auth::send(
+                &self.inner,
+                &self.client,
+                with_body(rb, &headers, body),
+                auth.as_ref(),
+                req.context,
+                "http request",
+            )
+            .await?;
 
-        let response = match req_builder.send().await {
-            Ok(r) => r,
-            Err(e) => {
+            let status = response.status().as_u16();
+            let response_headers: HashMap<String, String> = response
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+                .collect();
+            let content_type = response_headers
+                .get("content-type")
+                .cloned()
+                .unwrap_or_default();
+
+            let body_bytes = response.bytes().await.map_err(|e| {
+                crate::error::communication_error(500, format!("failed to read response: {e}"))
+            })?;
+
+            // Status handling.
+            let ok = if redirect {
+                (200..400).contains(&status)
+            } else {
+                (200..300).contains(&status)
+            };
+            if !ok {
                 return Err(crate::error::communication_error(
-                    500,
-                    format!("http request failed: {e}"),
+                    status,
+                    format!("http request returned status {status}"),
                 ));
             }
-        };
 
-        let status = response.status().as_u16();
-        let response_headers: HashMap<String, String> = response
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-            .collect();
-        let content_type = response_headers
-            .get("content-type")
-            .cloned()
-            .unwrap_or_default();
+            let content = deserialize_body(&body_bytes, &content_type);
 
-        let body_bytes = response.bytes().await.map_err(|e| {
-            crate::error::communication_error(500, format!("failed to read response: {e}"))
-        })?;
-
-        // Status handling.
-        let ok = if redirect {
-            (200..400).contains(&status)
-        } else {
-            (200..300).contains(&status)
-        };
-        if !ok {
-            return Err(crate::error::communication_error(
-                status,
-                format!("http request returned status {status}"),
-            ));
-        }
-
-        let content = deserialize_body(&body_bytes, &content_type);
-
-        match output {
-            "raw" => Ok(
-                json!({ "content": base64::engine::general_purpose::STANDARD.encode(&body_bytes) }),
-            ),
-            "response" => Ok(json!({
-                "request": {
-                    "method": method,
-                    "uri": uri,
-                    "headers": headers,
-                },
-                "headers": response_headers,
-                "statusCode": status,
-                "content": content.unwrap_or(Value::Null),
-            })),
-            _ => Ok(content.unwrap_or(Value::Null)),
-        }
+            match output {
+                "raw" => Ok(Value::String(
+                    base64::engine::general_purpose::STANDARD.encode(&body_bytes),
+                )),
+                "response" => Ok(json!({
+                    "request": {
+                        "method": method,
+                        "uri": uri,
+                        "headers": headers,
+                    },
+                    "headers": response_headers,
+                    "statusCode": status,
+                    "content": content.unwrap_or(Value::Null),
+                })),
+                _ => Ok(content.unwrap_or(Value::Null)),
+            }
+        })
+        .await
     }
 }
 
 #[cfg(feature = "http")]
-fn is_json_content_type(headers: &HashMap<String, String>) -> bool {
+fn content_type(headers: &HashMap<String, String>) -> Option<&str> {
     headers
-        .get("content-type")
-        .map(|ct| ct.contains("json"))
-        .unwrap_or(false)
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.as_str())
+}
+
+/// Writes the body as the `Content-Type` header asks. Without one, text is sent
+/// as it is and anything else as JSON.
+#[cfg(feature = "http")]
+fn with_body(
+    request: reqwest::RequestBuilder,
+    headers: &HashMap<String, String>,
+    body: Option<Value>,
+) -> reqwest::RequestBuilder {
+    let Some(body) = body else {
+        return request;
+    };
+    let kind = content_type(headers).map(str::to_ascii_lowercase);
+    match (kind, body) {
+        (Some(kind), Value::Object(fields)) if kind.contains("x-www-form-urlencoded") => {
+            let fields: Vec<(String, String)> = fields
+                .into_iter()
+                .map(|(name, value)| {
+                    let value = match value {
+                        Value::String(text) => text,
+                        other => other.to_string(),
+                    };
+                    (name, value)
+                })
+                .collect();
+            // The header is already set; `form` only sets it when it is absent.
+            request.form(&fields)
+        }
+        (Some(kind), body) if kind.contains("json") => request.body(body.to_string()),
+        (_, Value::String(text)) => request.body(text),
+        (Some(_), body) => request.body(body.to_string()),
+        (None, body) => request.json(&body),
+    }
 }
 
 #[cfg(feature = "http")]
@@ -459,7 +518,7 @@ fn deserialize_body(bytes: &[u8], content_type: &str) -> Option<Value> {
 }
 
 #[cfg(feature = "http")]
-fn resolve_endpoint(
+pub(crate) fn resolve_endpoint(
     endpoint: &Value,
     ctx: &ExpressionContext,
     inner: &Arc<RuntimeInner>,
@@ -485,11 +544,14 @@ fn resolve_endpoint(
     // Expand `${...}` interpolation and `{var}` URI templates.
     let vars = ctx.as_variable_map();
     let interpolated = inner
-        .expression
+        .engine()
         .evaluate_interpolation(&uri_raw, &ctx.input, &vars)
         .map_err(|e| crate::error::expression_error(e.to_string()))?;
     let uri = interpolated.as_str().unwrap_or(&uri_raw).to_string();
     let uri = expand_uri_template(&uri, &ctx.workflow.clone().unwrap_or(Value::Null));
+    if uri.trim().is_empty() {
+        return Err(crate::error::semantic_error("missing `endpoint`"));
+    }
     Ok((uri, auth))
 }
 
@@ -522,7 +584,7 @@ fn expand_uri_template(uri: &str, workflow: &Value) -> String {
 }
 
 #[cfg(feature = "http")]
-fn resolve_headers(
+pub(crate) fn resolve_headers(
     headers: Option<&Value>,
     ctx: &ExpressionContext,
     inner: &Arc<RuntimeInner>,
@@ -577,7 +639,7 @@ fn resolve_body(
 }
 
 #[cfg(feature = "http")]
-fn interpolate_value(
+pub(crate) fn interpolate_value(
     inner: &Arc<RuntimeInner>,
     value: &Value,
     ctx: &ExpressionContext,
@@ -602,48 +664,7 @@ fn interpolate_value(
     }
 }
 
-#[cfg(feature = "http")]
-fn apply_auth(
-    auth: Option<Value>,
-    headers: &mut HashMap<String, String>,
-    ctx: &ExpressionContext,
-    inner: &Arc<RuntimeInner>,
-) -> Result<(), WorkflowError> {
-    let Some(Value::Object(map)) = auth else {
-        return Ok(());
-    };
-    if let Some(Value::Object(basic)) = map.get("basic") {
-        let username = resolve_optional_str(basic.get("username"), ctx, inner)?;
-        let password = resolve_optional_str(basic.get("password"), ctx, inner)?;
-        let token =
-            base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
-        headers.insert("authorization".to_string(), format!("Basic {token}"));
-    } else if let Some(Value::Object(bearer)) = map.get("bearer") {
-        let token = resolve_optional_str(bearer.get("token"), ctx, inner)?;
-        headers.insert("authorization".to_string(), format!("Bearer {token}"));
-    }
-    Ok(())
-}
-
-#[cfg(feature = "http")]
-fn resolve_optional_str(
-    v: Option<&Value>,
-    ctx: &ExpressionContext,
-    inner: &Arc<RuntimeInner>,
-) -> Result<String, WorkflowError> {
-    match v {
-        None => Ok(String::new()),
-        Some(v) => {
-            let resolved = crate::engine::eval_interpolation(inner, v, ctx)?;
-            Ok(resolved
-                .as_str()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| resolved.to_string()))
-        }
-    }
-}
-
-#[cfg(feature = "http")]
+#[cfg(any(feature = "http", feature = "grpc-native"))]
 pub(crate) fn enforce_network_policy(
     inner: &Arc<RuntimeInner>,
     uri: &str,
@@ -668,8 +689,12 @@ pub(crate) fn enforce_network_policy(
 
 /// Performs an HTTP request and returns the raw JSON response body.
 #[cfg(feature = "http")]
+#[allow(clippy::too_many_arguments)]
 async fn send_json_request(
+    inner: &Arc<RuntimeInner>,
     client: &reqwest::Client,
+    auth: Option<&Value>,
+    ctx: &ExpressionContext,
     method: reqwest::Method,
     uri: &str,
     headers: &HashMap<String, String>,
@@ -682,9 +707,8 @@ async fn send_json_request(
     if let Some(b) = body {
         rb = rb.json(b);
     }
-    let response = rb.send().await.map_err(|e| {
-        crate::error::communication_error(500, format!("request to `{uri}` failed: {e}"))
-    })?;
+    let what = format!("request to `{uri}`");
+    let response = crate::auth::send(inner, client, rb, auth, ctx, &what).await?;
     let status = response.status().as_u16();
     let response_headers: HashMap<String, String> = response
         .headers()
@@ -755,103 +779,114 @@ impl McpInvoker {
 #[async_trait::async_trait]
 impl FunctionInvoker for McpInvoker {
     async fn invoke(&self, req: FunctionRequest<'_>) -> Result<Value, WorkflowError> {
-        let args = &req.args;
-        let tool = args
-            .get("tool")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| crate::error::semantic_error("mcp call requires a `tool`"))?
-            .to_string();
-        let arguments = args
-            .get("arguments")
-            .cloned()
-            .unwrap_or(Value::Object(Map::new()));
+        crate::platform::local(async move {
+            let args = &req.args;
+            if args.contains_key("transport") {
+                return crate::calls::mcp::call(&self.inner, &self.client, args, req.context).await;
+            }
+            let tool = args
+                .get("tool")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| crate::error::semantic_error("mcp call requires a `tool`"))?
+                .to_string();
+            let arguments = args
+                .get("arguments")
+                .cloned()
+                .unwrap_or(Value::Object(Map::new()));
 
-        let endpoint = args
-            .get("endpoint")
-            .ok_or_else(|| crate::error::semantic_error("mcp call requires an `endpoint`"))?;
-        let (uri, auth) = resolve_endpoint(endpoint, req.context, &self.inner)?;
-        enforce_network_policy(&self.inner, &uri)?;
+            let endpoint = args
+                .get("endpoint")
+                .ok_or_else(|| crate::error::semantic_error("mcp call requires an `endpoint`"))?;
+            let (uri, auth) = resolve_endpoint(endpoint, req.context, &self.inner)?;
+            enforce_network_policy(&self.inner, &uri)?;
 
-        let mut headers = resolve_headers(args.get("headers"), req.context, &self.inner)?;
-        headers.insert("content-type".into(), "application/json".into());
-        apply_auth(auth, &mut headers, req.context, &self.inner)?;
+            let mut headers = resolve_headers(args.get("headers"), req.context, &self.inner)?;
+            headers.insert("content-type".into(), "application/json".into());
 
-        let request = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": { "name": tool, "arguments": arguments },
-        });
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": arguments },
+            });
 
-        let (status, resp_headers, content_type, bytes) = send_json_request(
-            &self.client,
-            reqwest::Method::POST,
-            &uri,
-            &headers,
-            Some(&request),
-        )
-        .await?;
+            let (status, resp_headers, content_type, bytes) = send_json_request(
+                &self.inner,
+                &self.client,
+                auth.as_ref(),
+                req.context,
+                reqwest::Method::POST,
+                &uri,
+                &headers,
+                Some(&request),
+            )
+            .await?;
 
-        if !(200..300).contains(&status) {
-            return Err(crate::error::communication_error(
-                status,
-                format!("mcp call returned status {status}"),
-            ));
-        }
-
-        let envelope: Value = serde_json::from_slice(&bytes).map_err(|e| {
-            crate::error::communication_error(500, format!("invalid mcp json-rpc response: {e}"))
-        })?;
-        // Surface JSON-RPC errors.
-        if let Some(err) = envelope.get("error") {
-            if !err.is_null() {
+            if !(200..300).contains(&status) {
                 return Err(crate::error::communication_error(
                     status,
-                    format!("mcp json-rpc error: {err}"),
+                    format!("mcp call returned status {status}"),
                 ));
             }
-        }
-        let result = envelope.get("result").cloned().unwrap_or(Value::Null);
 
-        let output = args
-            .get("output")
-            .and_then(|v| v.as_str())
-            .unwrap_or("content");
-        if output == "response" {
-            return shape_response(
-                &uri,
-                "post",
-                &headers,
-                status,
-                resp_headers,
-                content_type,
-                &bytes,
-                "response",
-            );
-        }
-        // By default return the joined text content of the tool result, falling
-        // back to the full result object.
-        Ok(result
-            .get("content")
-            .and_then(|c| c.as_array())
-            .map(|items| {
-                let text: Vec<String> = items
-                    .iter()
-                    .filter_map(|i| {
-                        if i.get("type").and_then(|t| t.as_str()) == Some("text") {
-                            i.get("text").and_then(|t| t.as_str()).map(String::from)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if text.is_empty() {
-                    result.clone()
-                } else {
-                    Value::String(text.join("\n"))
+            let envelope: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                crate::error::communication_error(
+                    500,
+                    format!("invalid mcp json-rpc response: {e}"),
+                )
+            })?;
+            // Surface JSON-RPC errors.
+            if let Some(err) = envelope.get("error") {
+                if !err.is_null() {
+                    return Err(crate::error::communication_error(
+                        status,
+                        format!("mcp json-rpc error: {err}"),
+                    ));
                 }
-            })
-            .unwrap_or(result))
+            }
+            let result = envelope.get("result").cloned().unwrap_or(Value::Null);
+
+            let output = args
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("content");
+            if output == "response" {
+                return shape_response(
+                    &uri,
+                    "post",
+                    &headers,
+                    status,
+                    resp_headers,
+                    content_type,
+                    &bytes,
+                    "response",
+                );
+            }
+            // By default return the joined text content of the tool result, falling
+            // back to the full result object.
+            Ok(result
+                .get("content")
+                .and_then(|c| c.as_array())
+                .map(|items| {
+                    let text: Vec<String> = items
+                        .iter()
+                        .filter_map(|i| {
+                            if i.get("type").and_then(|t| t.as_str()) == Some("text") {
+                                i.get("text").and_then(|t| t.as_str()).map(String::from)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if text.is_empty() {
+                        result.clone()
+                    } else {
+                        Value::String(text.join("\n"))
+                    }
+                })
+                .unwrap_or(result))
+        })
+        .await
     }
 }
 
@@ -878,80 +913,91 @@ impl A2aInvoker {
 #[async_trait::async_trait]
 impl FunctionInvoker for A2aInvoker {
     async fn invoke(&self, req: FunctionRequest<'_>) -> Result<Value, WorkflowError> {
-        let args = &req.args;
-        let endpoint = args
-            .get("endpoint")
-            .ok_or_else(|| crate::error::semantic_error("a2a call requires an `endpoint`"))?;
-        let (uri, auth) = resolve_endpoint(endpoint, req.context, &self.inner)?;
-        enforce_network_policy(&self.inner, &uri)?;
+        crate::platform::local(async move {
+            let args = &req.args;
+            if args.contains_key("server") || args.contains_key("agentCard") {
+                return crate::calls::a2a::call(&self.inner, &self.client, args, req.context).await;
+            }
+            let endpoint = args
+                .get("endpoint")
+                .ok_or_else(|| crate::error::semantic_error("a2a call requires an `endpoint`"))?;
+            let (uri, auth) = resolve_endpoint(endpoint, req.context, &self.inner)?;
+            enforce_network_policy(&self.inner, &uri)?;
 
-        let method = args
-            .get("method")
-            .and_then(|v| v.as_str())
-            .unwrap_or("message/send");
-        let params = args
-            .get("params")
-            .cloned()
-            .or_else(|| args.get("message").cloned())
-            .unwrap_or(Value::Object(Map::new()));
+            let method = args
+                .get("method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("message/send");
+            let params = args
+                .get("params")
+                .cloned()
+                .or_else(|| args.get("message").cloned())
+                .unwrap_or(Value::Object(Map::new()));
 
-        let mut headers = resolve_headers(args.get("headers"), req.context, &self.inner)?;
-        headers.insert("content-type".into(), "application/json".into());
-        apply_auth(auth, &mut headers, req.context, &self.inner)?;
+            let mut headers = resolve_headers(args.get("headers"), req.context, &self.inner)?;
+            headers.insert("content-type".into(), "application/json".into());
 
-        let request = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": params,
-        });
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params,
+            });
 
-        let (status, resp_headers, content_type, bytes) = send_json_request(
-            &self.client,
-            reqwest::Method::POST,
-            &uri,
-            &headers,
-            Some(&request),
-        )
-        .await?;
+            let (status, resp_headers, content_type, bytes) = send_json_request(
+                &self.inner,
+                &self.client,
+                auth.as_ref(),
+                req.context,
+                reqwest::Method::POST,
+                &uri,
+                &headers,
+                Some(&request),
+            )
+            .await?;
 
-        if !(200..300).contains(&status) {
-            return Err(crate::error::communication_error(
-                status,
-                format!("a2a call returned status {status}"),
-            ));
-        }
-
-        let envelope: Value = serde_json::from_slice(&bytes).map_err(|e| {
-            crate::error::communication_error(500, format!("invalid a2a json-rpc response: {e}"))
-        })?;
-        if let Some(err) = envelope.get("error") {
-            if !err.is_null() {
+            if !(200..300).contains(&status) {
                 return Err(crate::error::communication_error(
                     status,
-                    format!("a2a json-rpc error: {err}"),
+                    format!("a2a call returned status {status}"),
                 ));
             }
-        }
-        let result = envelope.get("result").cloned().unwrap_or(Value::Null);
 
-        let output = args
-            .get("output")
-            .and_then(|v| v.as_str())
-            .unwrap_or("content");
-        if output == "response" {
-            return shape_response(
-                &uri,
-                "post",
-                &headers,
-                status,
-                resp_headers,
-                content_type,
-                &bytes,
-                "response",
-            );
-        }
-        Ok(result)
+            let envelope: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                crate::error::communication_error(
+                    500,
+                    format!("invalid a2a json-rpc response: {e}"),
+                )
+            })?;
+            if let Some(err) = envelope.get("error") {
+                if !err.is_null() {
+                    return Err(crate::error::communication_error(
+                        status,
+                        format!("a2a json-rpc error: {err}"),
+                    ));
+                }
+            }
+            let result = envelope.get("result").cloned().unwrap_or(Value::Null);
+
+            let output = args
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("content");
+            if output == "response" {
+                return shape_response(
+                    &uri,
+                    "post",
+                    &headers,
+                    status,
+                    resp_headers,
+                    content_type,
+                    &bytes,
+                    "response",
+                );
+            }
+            Ok(result)
+        })
+        .await
     }
 }
 
@@ -1045,7 +1091,7 @@ impl AsyncApiInvoker {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
         let compiled = filter_source
-            .map(|src| self.inner.expression.compile(&src))
+            .map(|src| self.inner.engine().compile(&src))
             .transpose()
             .map_err(|e| {
                 WorkflowError::new(
@@ -1055,7 +1101,7 @@ impl AsyncApiInvoker {
                 )
             })?;
         let vars = ctx.as_variable_map();
-        let expression = self.inner.expression.clone();
+        let expression = self.inner.engine().clone();
         let vars_for_filter = vars.clone();
 
         let subscription = self
@@ -1117,114 +1163,133 @@ impl AsyncApiInvoker {
 #[cfg(feature = "http")]
 #[async_trait::async_trait]
 impl FunctionInvoker for AsyncApiInvoker {
+    fn streams_subscriptions(&self) -> bool {
+        true
+    }
+
     async fn invoke(&self, req: FunctionRequest<'_>) -> Result<Value, WorkflowError> {
-        let args = &req.args;
+        crate::platform::local(async move {
+            let args = &req.args;
+            if crate::calls::asyncapi::is_spec_shape(args) {
+                return crate::calls::asyncapi::call(&self.inner, &self.client, args, req.context)
+                    .await;
+            }
 
-        let message = args
-            .get("message")
-            .cloned()
-            .unwrap_or(Value::Object(Map::new()));
+            let message = args
+                .get("message")
+                .cloned()
+                .unwrap_or(Value::Object(Map::new()));
 
-        let doc_value = args
-            .get("document")
-            .or_else(|| args.get("spec"))
-            .ok_or_else(|| crate::error::semantic_error("asyncapi call requires a `document`"))?;
-        let document = match doc_value {
-            Value::Object(m) if m.contains_key("endpoint") => self.document(&m["endpoint"]).await?,
-            other => self.document(other).await?,
-        };
+            let doc_value = args
+                .get("document")
+                .or_else(|| args.get("spec"))
+                .ok_or_else(|| {
+                    crate::error::semantic_error("asyncapi call requires a `document`")
+                })?;
+            let document = match doc_value {
+                Value::Object(m) if m.contains_key("endpoint") => {
+                    self.document(&m["endpoint"]).await?
+                }
+                other => self.document(other).await?,
+            };
 
-        // Locate the channel operation by operationId or channel name.
-        let operation_id = args
-            .get("operationId")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let channel_name = args.get("channel").and_then(|v| v.as_str()).unwrap_or("");
+            // Locate the channel operation by operationId or channel name.
+            let operation_id = args
+                .get("operationId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let channel_name = args.get("channel").and_then(|v| v.as_str()).unwrap_or("");
 
-        let channels = document
-            .get("channels")
-            .and_then(|c| c.as_object())
-            .ok_or_else(|| crate::error::semantic_error("asyncapi document has no channels"))?;
+            let channels = document
+                .get("channels")
+                .and_then(|c| c.as_object())
+                .ok_or_else(|| crate::error::semantic_error("asyncapi document has no channels"))?;
 
-        let target = resolve_asyncapi_operation(channels, operation_id, channel_name)?;
+            let target = resolve_asyncapi_operation(channels, operation_id, channel_name)?;
 
-        // Broker-based transport: when the call declares a broker transport (or
-        // no HTTP server is available), publish/consume through the runtime's
-        // `EventPublisher`/`EventConsumer` instead of an HTTP channel binding.
-        let wants_broker = args
-            .get("transport")
-            .and_then(|t| t.get("broker"))
-            .is_some()
-            || args.get("broker").is_some();
-        if wants_broker {
-            return self.invoke_broker(&target, args, req.context).await;
-        }
+            // Broker-based transport: when the call declares a broker transport (or
+            // no HTTP server is available), publish/consume through the runtime's
+            // `EventPublisher`/`EventConsumer` instead of an HTTP channel binding.
+            let wants_broker = args
+                .get("transport")
+                .and_then(|t| t.get("broker"))
+                .is_some()
+                || args.get("broker").is_some();
+            if wants_broker {
+                return self.invoke_broker(&target, args, req.context).await;
+            }
 
-        // Determine the endpoint: explicit override, the channel's server url
-        // (from the document origin) or the operation's HTTP server binding.
-        let endpoint_override = args.get("endpoint").cloned();
-        let (uri, _auth) = match endpoint_override {
-            Some(Value::Object(m)) if m.contains_key("uri") => (
-                m["uri"].as_str().unwrap_or_default().to_string(),
-                None::<Value>,
-            ),
-            Some(Value::String(s)) => (s, None::<Value>),
-            _ => (String::new(), None::<Value>),
-        };
-        let mut uri = uri;
-        if uri.is_empty() {
-            if let Some(base) = document.get("servers").and_then(|s| s.as_object()) {
-                // Prefer the first http/https server url for the channel.
-                let url = base.values().find_map(|v| {
-                    v.get("url")
-                        .and_then(|u| u.as_str())
-                        .filter(|u| u.starts_with("http"))
-                        .map(|u| u.to_string())
-                });
-                if let Some(u) = url {
-                    uri = u.trim_end_matches('/').to_string() + target.path;
+            // Determine the endpoint: explicit override, the channel's server url
+            // (from the document origin) or the operation's HTTP server binding.
+            let endpoint_override = args.get("endpoint").cloned();
+            let (uri, auth) = match endpoint_override {
+                Some(Value::Object(m)) if m.contains_key("uri") => (
+                    m["uri"].as_str().unwrap_or_default().to_string(),
+                    m.get("authentication").cloned(),
+                ),
+                Some(Value::String(s)) => (s, None),
+                _ => (String::new(), None),
+            };
+            let auth = args.get("authentication").cloned().or(auth);
+            let mut uri = uri;
+            if uri.is_empty() {
+                if let Some(base) = document.get("servers").and_then(|s| s.as_object()) {
+                    // Prefer the first http/https server url for the channel.
+                    let url = base.values().find_map(|v| {
+                        v.get("url")
+                            .and_then(|u| u.as_str())
+                            .filter(|u| u.starts_with("http"))
+                            .map(|u| u.to_string())
+                    });
+                    if let Some(u) = url {
+                        uri = u.trim_end_matches('/').to_string() + target.path;
+                    }
                 }
             }
-        }
-        if uri.is_empty() {
-            // Fall back to a relative publish path derived from the channel.
-            uri = format!("{}{}", target.channel.trim_start_matches('/'), "/");
-        }
+            if uri.is_empty() {
+                // Fall back to a relative publish path derived from the channel.
+                uri = format!("{}{}", target.channel.trim_start_matches('/'), "/");
+            }
 
-        enforce_network_policy(&self.inner, &uri)?;
-        let mut headers = resolve_headers(args.get("headers"), req.context, &self.inner)?;
-        headers.insert("content-type".into(), "application/json".into());
+            enforce_network_policy(&self.inner, &uri)?;
+            let mut headers = resolve_headers(args.get("headers"), req.context, &self.inner)?;
+            headers.insert("content-type".into(), "application/json".into());
 
-        let (status, resp_headers, content_type, bytes) = send_json_request(
-            &self.client,
-            reqwest::Method::POST,
-            &uri,
-            &headers,
-            Some(&message),
-        )
-        .await?;
+            let (status, resp_headers, content_type, bytes) = send_json_request(
+                &self.inner,
+                &self.client,
+                auth.as_ref(),
+                req.context,
+                reqwest::Method::POST,
+                &uri,
+                &headers,
+                Some(&message),
+            )
+            .await?;
 
-        if !(200..300).contains(&status) {
-            return Err(crate::error::communication_error(
+            if !(200..300).contains(&status) {
+                return Err(crate::error::communication_error(
+                    status,
+                    format!("asyncapi publish returned status {status}"),
+                ));
+            }
+
+            let output = args
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("content");
+            shape_response(
+                &uri,
+                "post",
+                &headers,
                 status,
-                format!("asyncapi publish returned status {status}"),
-            ));
-        }
-
-        let output = args
-            .get("output")
-            .and_then(|v| v.as_str())
-            .unwrap_or("content");
-        shape_response(
-            &uri,
-            "post",
-            &headers,
-            status,
-            resp_headers,
-            content_type,
-            &bytes,
-            output,
-        )
+                resp_headers,
+                content_type,
+                &bytes,
+                output,
+            )
+        })
+        .await
     }
 }
 
@@ -1298,49 +1363,54 @@ impl GrpcInvoker {
 #[async_trait::async_trait]
 impl FunctionInvoker for GrpcInvoker {
     async fn invoke(&self, req: FunctionRequest<'_>) -> Result<Value, WorkflowError> {
-        let args = &req.args;
-        let endpoint = args
-            .get("endpoint")
-            .ok_or_else(|| crate::error::semantic_error("grpc call requires an `endpoint`"))?;
-        let (uri, auth) = resolve_endpoint(endpoint, req.context, &self.inner)?;
-        enforce_network_policy(&self.inner, &uri)?;
+        crate::platform::local(async move {
+            let args = &req.args;
+            let endpoint = args
+                .get("endpoint")
+                .ok_or_else(|| crate::error::semantic_error("grpc call requires an `endpoint`"))?;
+            let (uri, auth) = resolve_endpoint(endpoint, req.context, &self.inner)?;
+            enforce_network_policy(&self.inner, &uri)?;
 
-        let message = args.get("message").cloned().unwrap_or(Value::Null);
+            let message = args.get("message").cloned().unwrap_or(Value::Null);
 
-        let mut headers = resolve_headers(args.get("headers"), req.context, &self.inner)?;
-        headers.insert("content-type".into(), "application/json".into());
-        apply_auth(auth, &mut headers, req.context, &self.inner)?;
+            let mut headers = resolve_headers(args.get("headers"), req.context, &self.inner)?;
+            headers.insert("content-type".into(), "application/json".into());
 
-        let (status, resp_headers, content_type, bytes) = send_json_request(
-            &self.client,
-            reqwest::Method::POST,
-            &uri,
-            &headers,
-            Some(&message),
-        )
-        .await?;
+            let (status, resp_headers, content_type, bytes) = send_json_request(
+                &self.inner,
+                &self.client,
+                auth.as_ref(),
+                req.context,
+                reqwest::Method::POST,
+                &uri,
+                &headers,
+                Some(&message),
+            )
+            .await?;
 
-        if !(200..300).contains(&status) {
-            return Err(crate::error::communication_error(
+            if !(200..300).contains(&status) {
+                return Err(crate::error::communication_error(
+                    status,
+                    format!("grpc call returned status {status}"),
+                ));
+            }
+
+            let output = args
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("content");
+            shape_response(
+                &uri,
+                "post",
+                &headers,
                 status,
-                format!("grpc call returned status {status}"),
-            ));
-        }
-
-        let output = args
-            .get("output")
-            .and_then(|v| v.as_str())
-            .unwrap_or("content");
-        shape_response(
-            &uri,
-            "post",
-            &headers,
-            status,
-            resp_headers,
-            content_type,
-            &bytes,
-            output,
-        )
+                resp_headers,
+                content_type,
+                &bytes,
+                output,
+            )
+        })
+        .await
     }
 }
 
@@ -1371,13 +1441,10 @@ mod tests {
     }
 
     #[test]
-    fn is_json_content_type_check() {
-        let mut h = HashMap::new();
-        h.insert("content-type".to_string(), "application/json".to_string());
-        assert!(is_json_content_type(&h));
-        let mut h2 = HashMap::new();
-        h2.insert("content-type".to_string(), "text/plain".to_string());
-        assert!(!is_json_content_type(&h2));
+    fn content_type_is_found_whatever_its_case() {
+        let headers = HashMap::from([("Content-Type".to_string(), "text/plain".to_string())]);
+        assert_eq!(content_type(&headers), Some("text/plain"));
+        assert_eq!(content_type(&HashMap::new()), None);
     }
 
     #[test]
@@ -1439,34 +1506,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_auth_basic_and_bearer() {
-        let rt = crate::Runtime::builder().build().unwrap();
-        let inner = rt.inner.clone();
-        let ctx = ExpressionContext {
-            input: json!({"u":"user","p":"pass"}),
-            ..Default::default()
-        };
-        let mut headers = HashMap::new();
-        apply_auth(
-            Some(json!({"basic": {"username": "${ .u }", "password": "${ .p }"}})),
-            &mut headers,
-            &ctx,
-            &inner,
-        )
-        .unwrap();
-        assert!(headers["authorization"].starts_with("Basic "));
-        let mut headers = HashMap::new();
-        apply_auth(
-            Some(json!({"bearer": {"token": "tok"}})),
-            &mut headers,
-            &ctx,
-            &inner,
-        )
-        .unwrap();
-        assert_eq!(headers["authorization"], "Bearer tok");
-    }
-
-    #[test]
     fn resolve_endpoint_uri_and_auth() {
         let rt = crate::Runtime::builder().build().unwrap();
         let inner = rt.inner.clone();
@@ -1509,31 +1548,11 @@ mod tests {
     }
 
     #[test]
-    fn resolve_optional_str_and_missing() {
-        let rt = crate::Runtime::builder().build().unwrap();
-        let inner = rt.inner.clone();
-        let ctx = ExpressionContext {
-            input: json!({"u":"u1"}),
-            ..Default::default()
-        };
-        let s = resolve_optional_str(Some(&json!("${ .u }")), &ctx, &inner).unwrap();
-        assert_eq!(s, "u1");
-        let s = resolve_optional_str(None, &ctx, &inner).unwrap();
-        assert_eq!(s, "");
-    }
-
-    #[test]
     fn resolve_endpoint_invalid_type_errors() {
         let rt = crate::Runtime::builder().build().unwrap();
         let inner = rt.inner.clone();
         let ctx = ExpressionContext::default();
         assert!(resolve_endpoint(&json!(42), &ctx, &inner).is_err());
-    }
-
-    #[test]
-    fn is_json_content_type_missing_header() {
-        let h: HashMap<String, String> = HashMap::new();
-        assert!(!is_json_content_type(&h));
     }
 
     #[test]

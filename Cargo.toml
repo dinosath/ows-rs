@@ -21,9 +21,12 @@ members = [
     "crates/ows-cli",
     "crates/ows-workflow-editor",
     "crates/ows-axum",
+    "crates/ows-gpui-editor",
+    "crates/ows-nodes",
     "playground",
     "examples",
 ]
+exclude = ["vendor"]
 default-members = [
     "crates/ows",
     "crates/ows-testing",
@@ -47,6 +50,9 @@ indexmap = { version = "2", features = ["serde"] }
 url = "2"
 regex = "1"
 base64 = "0.22"
+md-5 = "0.11"
+sha2 = "0.11"
+hmac = "0.13"
 jsonschema = "0.18"
 cron = "0.12"
 chrono = "0.4"
@@ -56,7 +62,8 @@ criterion = "0.5"
 
 # Official Open Workflow Specification Rust SDK. Used as the primary
 # representation of OWS workflow definitions.
-serverless_workflow_core = { git = "https://github.com/open-workflow-specification/sdk-rust", rev = "12d7c5b2ef76bc5186f949e3a3d649db6a3f3ba5" }
+# A patched copy: see vendor/serverless_workflow_core/PATCHES.md.
+serverless_workflow_core = { path = "vendor/serverless_workflow_core" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -11,8 +11,12 @@ repository.workspace = true
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 async-trait = { workspace = true }
-tokio = { workspace = true }
+# The browser has no threads, files or processes; see the native table below.
+tokio = { version = "1", features = ["sync", "macros", "rt"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ows-core = { path = "../ows-core" }
 ows-events = { path = "../ows-events" }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { workspace = true }

@@ -72,6 +72,9 @@ pub struct CompiledWorkflow {
     pub output: DataDef,
     /// The workflow timeout.
     pub timeout: Option<Duration>,
+    /// The runtime expression that gives the workflow timeout, in place of
+    /// `timeout`.
+    pub timeout_expression: Option<String>,
     /// The evaluation configuration.
     pub evaluate: EvalConfig,
     /// The declared secrets.
@@ -106,6 +109,11 @@ pub struct CompiledExtension {
 pub struct CompiledSchedule {
     /// The schedule trigger.
     pub trigger: ows_core::ScheduleTrigger,
+    /// The interval of an `every` or `after` trigger given as a runtime
+    /// expression. It is evaluated when the schedule starts.
+    pub expression: Option<String>,
+    /// How triggering events become the workflow's input.
+    pub read: String,
 }
 
 /// A compiled task within a scope.
@@ -125,6 +133,8 @@ pub struct CompiledTask {
     pub export: DataDef,
     /// The task timeout.
     pub timeout: Option<Duration>,
+    /// A runtime expression that yields the task timeout, instead of `timeout`.
+    pub timeout_expression: Option<String>,
     /// The flow directive (`then`).
     pub then: Option<String>,
     /// The task's metadata.
@@ -289,6 +299,24 @@ pub struct RetryPolicyDef {
     pub attempt_duration: Option<Duration>,
     /// The overall retry duration limit.
     pub retry_duration: Option<Duration>,
+    /// The durations above that are runtime expressions, evaluated each time
+    /// the policy applies. Their values replace the fields of the same name.
+    pub expressions: RetryExpressions,
+}
+
+/// The durations of a [`RetryPolicyDef`] given as runtime expressions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetryExpressions {
+    /// For `delay`.
+    pub delay: Option<String>,
+    /// For the lower end of `jitter`.
+    pub jitter_from: Option<String>,
+    /// For the upper end of `jitter`.
+    pub jitter_to: Option<String>,
+    /// For `attempt_duration`.
+    pub attempt_duration: Option<String>,
+    /// For `retry_duration`.
+    pub retry_duration: Option<String>,
 }
 
 /// A retry backoff strategy.
@@ -341,6 +369,10 @@ pub struct ListenForeachDef {
     pub at: Option<String>,
     /// The iteration body scope.
     pub body: Vec<CompiledTask>,
+    /// Transforms each iteration's output.
+    pub output: DataDef,
+    /// Sets `$context` after each iteration.
+    pub export: DataDef,
 }
 
 /// The event consumption strategy for a listen task.
@@ -428,8 +460,19 @@ pub struct RunContainer {
     pub environment: HashMap<String, String>,
     /// The stdin expression.
     pub stdin: Option<String>,
+    /// When the container is deleted: its cleanup policy and, for
+    /// `eventually`, how long after it ran.
+    pub lifetime: Option<(String, Option<Duration>)>,
+    /// The `lifetime.after` given as a runtime expression.
+    pub after_expression: Option<String>,
+    /// When the image is pulled.
+    pub pull_policy: Option<String>,
     /// The container name expression.
     pub name: Option<String>,
+    /// Published ports, host to container.
+    pub ports: Vec<(u16, u16)>,
+    /// Mounted volumes, host path to container path.
+    pub volumes: Vec<(String, String)>,
 }
 
 /// A script process.
@@ -437,10 +480,14 @@ pub struct RunContainer {
 pub struct RunScript {
     /// The language.
     pub language: String,
-    /// The code.
+    /// The code, when written inline.
     pub code: String,
+    /// The external resource the code is read from otherwise.
+    pub source: Option<serde_json::Value>,
     /// The arguments.
     pub arguments: Vec<String>,
+    /// Named values the script can read, when `arguments` is a map.
+    pub variables: serde_json::Map<String, serde_json::Value>,
     /// The environment.
     pub environment: HashMap<String, String>,
     /// The stdin expression.
@@ -458,6 +505,8 @@ pub struct RunShell {
     pub environment: HashMap<String, String>,
     /// The stdin expression.
     pub stdin: Option<String>,
+    /// The working directory.
+    pub directory: Option<String>,
 }
 
 /// A workflow process.
@@ -488,6 +537,8 @@ pub enum RunReturn {
 pub struct WaitDef {
     /// The duration to wait.
     pub duration: Duration,
+    /// A runtime expression that yields the duration, instead of `duration`.
+    pub expression: Option<String>,
 }
 
 /// Resolves a duration-or-expression into an optional concrete [`Duration`].
@@ -696,7 +747,8 @@ mod tests {
         assert_eq!(CompiledTaskKind::Do(vec![]).type_name(), "do");
         assert_eq!(
             CompiledTaskKind::Wait(WaitDef {
-                duration: Duration::ZERO
+                duration: Duration::ZERO,
+                expression: None
             })
             .type_name(),
             "wait"

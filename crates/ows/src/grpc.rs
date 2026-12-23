@@ -81,7 +81,10 @@ impl FunctionInvoker for NativeGrpcInvoker {
                 )
             })?;
 
-        let request = encode_request(&method, arguments)?;
+        let mut request = tonic::Request::new(encode_request(&method, arguments)?);
+        if let Some(policy) = service.get("authentication") {
+            sign(&self.inner, policy, req.context, &mut request).await?;
+        }
         let mut client = tonic::client::Grpc::new(channel);
         client
             .ready()
@@ -98,21 +101,47 @@ impl FunctionInvoker for NativeGrpcInvoker {
         let codec = DynamicCodec {
             output: method.output(),
         };
-        let response = client
-            .unary(tonic::Request::new(request), path, codec)
-            .await
-            .map_err(|e| {
-                crate::error::communication_error(
-                    500,
-                    format!("gRPC call `{service_name}/{method_name}` failed: {e}"),
-                )
-            })?;
+        let response = client.unary(request, path, codec).await.map_err(|e| {
+            crate::error::communication_error(
+                500,
+                format!("gRPC call `{service_name}/{method_name}` failed: {e}"),
+            )
+        })?;
 
         let reply = response.into_inner();
         serde_json::to_value(&reply).map_err(|e| {
             crate::error::runtime_error(format!("failed to encode gRPC response: {e}"))
         })
     }
+}
+
+/// Puts a policy's `Authorization` value in the request's metadata.
+#[cfg(feature = "http")]
+async fn sign<T>(
+    inner: &Arc<RuntimeInner>,
+    policy: &Value,
+    ctx: &ows_core::ExpressionContext,
+    request: &mut tonic::Request<T>,
+) -> Result<(), WorkflowError> {
+    let client = reqwest::Client::new();
+    let header = crate::auth::authorization(inner, &client, policy, ctx).await?;
+    let value = header.parse().map_err(|_| {
+        crate::error::semantic_error("the authorization value is not valid gRPC metadata")
+    })?;
+    request.metadata_mut().insert("authorization", value);
+    Ok(())
+}
+
+#[cfg(not(feature = "http"))]
+async fn sign<T>(
+    _inner: &Arc<RuntimeInner>,
+    _policy: &Value,
+    _ctx: &ows_core::ExpressionContext,
+    _request: &mut tonic::Request<T>,
+) -> Result<(), WorkflowError> {
+    Err(crate::error::semantic_error(
+        "gRPC authentication needs the `http` feature",
+    ))
 }
 
 /// Dispatches the `grpc` function to the native protobuf/HTTP-2 transport when

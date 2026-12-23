@@ -37,6 +37,10 @@ pub struct RuntimePolicy {
     pub allow_containers: bool,
     /// Whether external network calls are allowed at all.
     pub allow_network: bool,
+    /// Whether a workflow may read local files through `file://` addresses,
+    /// such as a script's `source` or a function.
+    #[serde(default)]
+    pub allow_file_access: bool,
     /// The network destinations allowed (host names). Empty means none.
     pub allowed_hosts: Vec<String>,
     /// The URL schemes allowed (e.g. `https`, `http`). Empty means none.
@@ -56,6 +60,7 @@ impl Default for RuntimePolicy {
             allow_scripts: false,
             allow_containers: false,
             allow_network: false,
+            allow_file_access: false,
             allowed_hosts: Vec::new(),
             allowed_schemes: Vec::new(),
         }

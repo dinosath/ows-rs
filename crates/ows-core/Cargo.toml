@@ -12,7 +12,17 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
-tokio = { version = "1", features = ["sync", "time"] }
+# The browser has no threads, files or processes; see the native table below.
+tokio = { version = "1", features = ["sync", "macros", "rt"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
 rand = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { version = "1", features = ["sync", "time"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+uuid = { version = "1", features = ["js"] }
+wasmtimer = "0.4"
+web-time = "1"

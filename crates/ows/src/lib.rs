@@ -10,6 +10,10 @@
 //! brokers and cloud providers; those are adapters behind the core traits.
 #![allow(clippy::result_large_err)]
 
+#[cfg(feature = "http")]
+mod auth;
+#[cfg(feature = "http")]
+mod calls;
 pub mod catalog;
 pub mod compile;
 pub mod engine;
@@ -17,6 +21,9 @@ pub mod error;
 #[cfg(feature = "grpc-native")]
 pub mod grpc;
 pub mod ir;
+mod language;
+pub mod observer;
+mod platform;
 pub mod process;
 pub mod runtime;
 pub mod schedule;
@@ -26,6 +33,7 @@ pub mod tasks;
 pub use ows_dsl::workflow_id;
 pub use ows_dsl::Workflow;
 pub use ows_dsl::WorkflowId;
+#[cfg(not(target_family = "wasm"))]
 pub use process::TokioProcessRunner;
 pub use runtime::{ExecutionCanceller, ExecutionHandle, Runtime, RuntimeBuilder, WorkflowInput};
 pub use schedule::ScheduleSet;

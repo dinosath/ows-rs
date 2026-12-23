@@ -1,0 +1,3 @@
+[build]
+# GitHub Pages serves the playground under /ows-rs/. Override with `trunk build --public-url /`.
+public_url = "/ows-rs/"

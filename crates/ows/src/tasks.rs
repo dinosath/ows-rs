@@ -4,12 +4,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::platform::{self, JoinSet};
 use ows_core::{
     ErrorKind, EventMessage, ExpressionContext, ProblemDetails, StandardErrorType, WorkflowError,
 };
 use serde_json::{json, Map, Value};
-use tokio::task::JoinSet;
 
+use crate::dsl_models;
 use crate::engine::{
     eval_expr, eval_interpolation, exec_scope, exec_task, is_truthy, parse_directive, ExecContext,
     FlowDirective,
@@ -54,16 +55,20 @@ pub(crate) async fn dispatch(
             });
         }
         CompiledTaskKind::Try(d) => {
-            task_try(inner, workflow, d, task_input, expr_ctx, exec_ctx).await?
+            let (output, directive) =
+                task_try(inner, workflow, d, task_input, expr_ctx, exec_ctx).await?;
+            return Ok(Dispatched { output, directive });
         }
         CompiledTaskKind::Emit(d) => task_emit(inner, workflow, d, expr_ctx).await?,
         CompiledTaskKind::Listen(d) => task_listen(inner, workflow, d, expr_ctx, exec_ctx).await?,
         CompiledTaskKind::Raise(d) => {
             return Err(task_raise(inner, workflow, task, d, expr_ctx, exec_ctx)?);
         }
-        CompiledTaskKind::Call(d) => task_call(inner, workflow, d, expr_ctx).await?,
+        CompiledTaskKind::Call(d) => {
+            Box::pin(task_call(inner, workflow, d, expr_ctx, exec_ctx)).await?
+        }
         CompiledTaskKind::Run(d) => task_run(inner, d, task_input, expr_ctx, exec_ctx).await?,
-        CompiledTaskKind::Wait(d) => task_wait(inner, d, exec_ctx).await?,
+        CompiledTaskKind::Wait(d) => task_wait(inner, d, task_input, expr_ctx, exec_ctx).await?,
     };
     Ok(Dispatched {
         output,
@@ -178,14 +183,14 @@ async fn task_fork(
     if def.compete {
         let mut set = JoinSet::new();
         for (i, branch) in def.branches.iter().enumerate() {
-            set.spawn(run_branch(
+            set.spawn(crate::language::carry(run_branch(
                 inner.clone(),
                 workflow.clone(),
                 branch.clone(),
                 task_input.clone(),
                 exec_ctx.clone(),
                 i,
-            ));
+            )));
         }
         let winner = match set.join_next().await {
             Some(Ok((_i, Ok(value)))) => value,
@@ -206,14 +211,14 @@ async fn task_fork(
     } else {
         let mut set = JoinSet::new();
         for (i, branch) in def.branches.iter().enumerate() {
-            set.spawn(run_branch(
+            set.spawn(crate::language::carry(run_branch(
                 inner.clone(),
                 workflow.clone(),
                 branch.clone(),
                 task_input.clone(),
                 exec_ctx.clone(),
                 i,
-            ));
+            )));
         }
 
         let mut results: Vec<Option<Result<Value, WorkflowError>>> = vec![None; def.branches.len()];
@@ -296,17 +301,28 @@ async fn task_try(
     task_input: &Value,
     expr_ctx: &ExpressionContext,
     exec_ctx: &mut ExecContext,
-) -> Result<Value, WorkflowError> {
+) -> Result<(Value, Option<FlowDirective>), WorkflowError> {
     let catch = &def.catch;
     let mut attempt: usize = 0;
+    // When the first attempt failed, which `limit.duration` counts from.
+    let mut failing_since: Option<platform::Instant> = None;
+    // `limit.attempt.duration`, which bounds each retry.
+    let mut attempt_limit: Option<Duration> = None;
 
     loop {
         if exec_ctx.cancel.is_cancelled() {
             return Err(WorkflowError::cancelled().with_execution(exec_ctx.execution_id.clone()));
         }
 
-        match exec_scope(inner, workflow, &def.body, exec_ctx, task_input, None).await {
-            Ok(output) => return Ok(output),
+        let body = exec_scope(inner, workflow, &def.body, exec_ctx, task_input, None);
+        let result = match attempt_limit {
+            Some(limit) => platform::timeout(limit, body)
+                .await
+                .unwrap_or_else(|_| Err(WorkflowError::timeout(None))),
+            None => body.await,
+        };
+        match result {
+            Ok(output) => return Ok((output, None)),
             Err(err) => {
                 set_error_var(exec_ctx, catch, &err);
 
@@ -314,36 +330,69 @@ async fn task_try(
                     return Err(err);
                 }
 
-                let retryable = catch
-                    .retry
-                    .as_ref()
-                    .map(|r| retryable(inner, r, &err, expr_ctx, exec_ctx))
-                    .transpose()?
-                    .unwrap_or(false);
-                let attempts_left = catch
-                    .retry
-                    .as_ref()
-                    .and_then(|r| r.attempt_count)
-                    .map(|limit| attempt < limit)
-                    .unwrap_or(false);
-
-                if retryable && attempts_left {
-                    attempt += 1;
-                    let delay = compute_delay(inner, catch.retry.as_ref().unwrap(), attempt);
-                    wait_with_cancel(exec_ctx, delay).await?;
-                    continue;
+                if let Some(retry) = &catch.retry {
+                    let attempts_left = retry.attempt_count.is_none_or(|limit| attempt < limit);
+                    if attempts_left && retryable(inner, retry, &err, expr_ctx, exec_ctx)? {
+                        let retry = evaluated_retry(inner, retry, expr_ctx, exec_ctx)?;
+                        let delay = compute_delay(inner, &retry, attempt + 1);
+                        let since = *failing_since.get_or_insert_with(platform::Instant::now);
+                        let in_time = retry
+                            .retry_duration
+                            .is_none_or(|limit| since.elapsed().saturating_add(delay) < limit);
+                        if in_time {
+                            attempt += 1;
+                            attempt_limit = retry.attempt_duration;
+                            wait_with_cancel(exec_ctx, delay).await?;
+                            // A policy without a delay or a limit must not
+                            // keep the thread to itself.
+                            tokio::task::yield_now().await;
+                            continue;
+                        }
+                    }
                 }
 
+                // `catch.then` sends the flow on from here, once handled.
+                let directive = catch.then.as_deref().map(parse_directive);
                 if let Some(do_tasks) = &catch.do_ {
                     let handler_output =
                         exec_scope(inner, workflow, do_tasks, exec_ctx, task_input, None).await?;
-                    return Ok(handler_output);
+                    return Ok((handler_output, directive));
                 }
 
-                return Ok(task_input.clone());
+                return Ok((task_input.clone(), directive));
             }
         }
     }
+}
+
+/// A retry policy with its durations worked out, for the error just caught.
+fn evaluated_retry(
+    inner: &Arc<RuntimeInner>,
+    retry: &RetryPolicyDef,
+    expr_ctx: &ExpressionContext,
+    exec_ctx: &ExecContext,
+) -> Result<RetryPolicyDef, WorkflowError> {
+    let mut policy = retry.clone();
+    let expressions = &retry.expressions;
+    if *expressions == Default::default() {
+        return Ok(policy);
+    }
+    let mut ctx = expr_ctx.clone();
+    ctx.extra_vars.extend(exec_ctx.loop_vars.clone());
+    let value = |expression: &Option<String>| {
+        expression
+            .as_ref()
+            .map(|expression| evaluate_duration(inner, expression, &ctx))
+            .transpose()
+    };
+    policy.delay = value(&expressions.delay)?.or(policy.delay);
+    if let Some((from, to)) = policy.jitter.as_mut() {
+        *from = value(&expressions.jitter_from)?.unwrap_or(*from);
+        *to = value(&expressions.jitter_to)?.unwrap_or(*to);
+    }
+    policy.attempt_duration = value(&expressions.attempt_duration)?.or(policy.attempt_duration);
+    policy.retry_duration = value(&expressions.retry_duration)?.or(policy.retry_duration);
+    Ok(policy)
 }
 
 fn set_error_var(exec_ctx: &mut ExecContext, catch: &CatchDef, err: &WorkflowError) {
@@ -553,10 +602,14 @@ async fn task_listen(
         .subscribe(Box::new(|_e: &EventMessage| true))
         .await?;
 
-    // Consume the events required by the strategy.
-    let consumed = gather_listen_events(
+    // Consume the events required by the strategy, running `foreach` for each
+    // as it arrives.
+    let (consumed, outputs) = gather_listen_events(
+        inner,
+        workflow,
+        def.foreach.as_ref(),
         &filters,
-        &vars,
+        vars,
         need,
         until_expression.as_deref(),
         &until_filters,
@@ -566,17 +619,15 @@ async fn task_listen(
     )
     .await?;
 
-    let read_values: Vec<Value> = consumed
-        .iter()
-        .map(|event| read_event(event, read))
-        .collect();
-
-    // Apply the optional `foreach` iterator over the consumed events.
-    if let Some(fe) = &def.foreach {
-        return foreach_listen(inner, workflow, fe, read_values, exec_ctx).await;
+    if def.foreach.is_some() {
+        return Ok(Value::Array(outputs));
     }
-
-    Ok(Value::Array(read_values))
+    Ok(Value::Array(
+        consumed
+            .iter()
+            .map(|event| read_event(event, read))
+            .collect(),
+    ))
 }
 
 /// How many events a listen strategy consumes before it may proceed.
@@ -600,15 +651,19 @@ enum ListenNeed {
 /// events consumed so far; an `until` strategy stops once its filters match.
 #[allow(clippy::too_many_arguments)]
 async fn gather_listen_events(
+    inner: &Arc<RuntimeInner>,
+    workflow: &Arc<CompiledWorkflow>,
+    foreach: Option<&ListenForeachDef>,
     filters: &[CompiledListenFilter],
-    vars: &Map<String, Value>,
+    mut vars: Map<String, Value>,
     need: ListenNeed,
     until_expression: Option<&str>,
     until_filters: &[CompiledListenFilter],
     read: &str,
     subscription: Arc<dyn ows_core::EventSubscription>,
-    exec_ctx: &ExecContext,
-) -> Result<Vec<EventMessage>, WorkflowError> {
+    exec_ctx: &mut ExecContext,
+) -> Result<(Vec<EventMessage>, Vec<Value>), WorkflowError> {
+    let mut outputs = Vec::new();
     let has_until = until_expression.is_some() || !until_filters.is_empty();
     let mut consumed: Vec<EventMessage> = Vec::new();
     // Tracks which filter (by index) has already been satisfied for `all`.
@@ -650,6 +705,7 @@ async fn gather_listen_events(
             break; // subscription closed
         };
 
+        let taken = consumed.len();
         let mut accepted = false;
         match need {
             ListenNeed::One => {
@@ -659,7 +715,7 @@ async fn gather_listen_events(
                     let mut trial = group.clone();
                     filters
                         .iter()
-                        .any(|f| filter_matches(exec_ctx, f, &event, vars, &mut trial))
+                        .any(|f| filter_matches(exec_ctx, f, &event, &vars, &mut trial))
                 };
                 if matched {
                     consumed.push(event.clone());
@@ -669,7 +725,7 @@ async fn gather_listen_events(
             ListenNeed::All(_) => {
                 let mut advanced = false;
                 for (i, f) in filters.iter().enumerate() {
-                    if !satisfied[i] && filter_matches(exec_ctx, f, &event, vars, &mut group) {
+                    if !satisfied[i] && filter_matches(exec_ctx, f, &event, &vars, &mut group) {
                         satisfied[i] = true;
                         advanced = true;
                     }
@@ -685,7 +741,7 @@ async fn gather_listen_events(
         if !until_filters.is_empty() {
             let mut advanced = false;
             for (i, f) in until_filters.iter().enumerate() {
-                if !until_state[i] && filter_matches(exec_ctx, f, &event, vars, &mut group) {
+                if !until_state[i] && filter_matches(exec_ctx, f, &event, &vars, &mut group) {
                     until_state[i] = true;
                     advanced = true;
                 }
@@ -698,16 +754,27 @@ async fn gather_listen_events(
             }
         }
 
+        if let Some(fe) = foreach.filter(|_| consumed.len() > taken) {
+            let item = read_event(&event, read);
+            let index = outputs.len();
+            outputs.push(foreach_item(inner, workflow, fe, item, index, exec_ctx).await?);
+            // `until` may look at what was exported for this event.
+            vars.insert("context".to_string(), exec_ctx.context_value().await);
+            if exec_ctx.ended.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+        }
+
         // `until` as an expression evaluated against the consumed events.
         if let Some(expr) = until_expression {
             let values = Value::Array(consumed.iter().map(|e| read_event(e, read)).collect());
-            if is_truthy(&eval_expr(&exec_ctx.inner, expr, &values, vars, None)?) {
+            if is_truthy(&eval_expr(&exec_ctx.inner, expr, &values, &vars, None)?) {
                 until_satisfied = true;
             }
         }
     }
 
-    Ok(consumed)
+    Ok((consumed, outputs))
 }
 
 /// A compiled `listen` filter: `with` attribute constraints plus correlation.
@@ -768,28 +835,85 @@ fn filter_matches(
 }
 
 /// Runs a listen `foreach` iterator body for each consumed event.
-async fn foreach_listen(
+async fn foreach_items(
     inner: &Arc<RuntimeInner>,
     workflow: &Arc<CompiledWorkflow>,
     fe: &ListenForeachDef,
     items: Vec<Value>,
     exec_ctx: &mut ExecContext,
 ) -> Result<Value, WorkflowError> {
-    let at_name = fe.at.clone().unwrap_or_else(|| "index".to_string());
     let mut outputs = Vec::new();
-    for (i, item) in items.into_iter().enumerate() {
-        if exec_ctx.cancel.is_cancelled() {
-            return Err(WorkflowError::cancelled().with_execution(exec_ctx.execution_id.clone()));
+    for (index, item) in items.into_iter().enumerate() {
+        outputs.push(foreach_item(inner, workflow, fe, item, index, exec_ctx).await?);
+        if exec_ctx.ended.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
         }
-        exec_ctx.loop_vars.insert(fe.item.clone(), item.clone());
-        exec_ctx.loop_vars.insert(at_name.clone(), json!(i));
+    }
+    Ok(Value::Array(outputs))
+}
 
-        let body_output = exec_scope(inner, workflow, &fe.body, exec_ctx, &item, None).await?;
-        outputs.push(body_output);
+/// Runs a `foreach` iterator body for one event or message.
+async fn foreach_item(
+    inner: &Arc<RuntimeInner>,
+    workflow: &Arc<CompiledWorkflow>,
+    fe: &ListenForeachDef,
+    item: Value,
+    index: usize,
+    exec_ctx: &mut ExecContext,
+) -> Result<Value, WorkflowError> {
+    if exec_ctx.cancel.is_cancelled() {
+        return Err(WorkflowError::cancelled().with_execution(exec_ctx.execution_id.clone()));
+    }
+    let at_name = fe.at.clone().unwrap_or_else(|| "index".to_string());
+    exec_ctx.loop_vars.insert(fe.item.clone(), item.clone());
+    exec_ctx.loop_vars.insert(at_name.clone(), json!(index));
 
-        exec_ctx.loop_vars.remove(&fe.item);
-        exec_ctx.loop_vars.remove(&at_name);
+    let mut output = exec_scope(inner, workflow, &fe.body, exec_ctx, &item, None).await?;
+    if let Some(source) = &fe.output.transform {
+        let vars = exec_ctx.variables(&item, &output, None);
+        output = eval_expr(inner, source, &output, &vars, None)?;
+    }
+    if let Some(source) = &fe.export.transform {
+        let vars = exec_ctx.variables(&item, &output, None);
+        let context = eval_expr(inner, source, &output, &vars, None)?;
+        exec_ctx.set_context(context).await;
+    }
 
+    exec_ctx.loop_vars.remove(&fe.item);
+    exec_ctx.loop_vars.remove(&at_name);
+    Ok(output)
+}
+
+/// An AsyncAPI subscription with `foreach`: each message is dealt with before
+/// the next is taken, so `until` sees what was exported for it.
+#[cfg(feature = "http")]
+async fn for_each_message(
+    inner: &Arc<RuntimeInner>,
+    workflow: &Arc<CompiledWorkflow>,
+    fe: &ListenForeachDef,
+    args: &HashMap<String, Value>,
+    expr_ctx: &ExpressionContext,
+    exec_ctx: &mut ExecContext,
+) -> Result<Value, WorkflowError> {
+    let client = reqwest::Client::new();
+    let mut subscription =
+        platform::local(crate::calls::asyncapi::open(inner, &client, args, expr_ctx)).await?;
+    let mut ctx = expr_ctx.clone();
+    let mut outputs = Vec::new();
+    loop {
+        let message = tokio::select! {
+            message = platform::local(subscription.next(inner, &ctx)) => message?,
+            _ = exec_ctx.cancel.notified() => {
+                return Err(WorkflowError::cancelled().with_execution(exec_ctx.execution_id.clone()));
+            }
+        };
+        let Some(message) = message else {
+            break;
+        };
+        let index = outputs.len();
+        outputs.push(foreach_item(inner, workflow, fe, message.clone(), index, exec_ctx).await?);
+        ctx.context = exec_ctx.context_value().await;
+        subscription.settle(inner, &ctx, &message)?;
         if exec_ctx.ended.load(std::sync::atomic::Ordering::SeqCst) {
             break;
         }
@@ -836,44 +960,355 @@ async fn task_call(
     inner: &Arc<RuntimeInner>,
     workflow: &Arc<CompiledWorkflow>,
     def: &CallDef,
-    expr_ctx: &ExpressionContext,
+    expr_ctx: &mut ExpressionContext,
+    exec_ctx: &mut ExecContext,
 ) -> Result<Value, WorkflowError> {
-    let args = interpolate_map(inner, &def.with, expr_ctx)?;
-
+    #[cfg_attr(not(feature = "http"), allow(unused_mut))]
+    let mut with = def.with.clone().unwrap_or_default();
+    // `$authorization` in the call itself needs signing in before it is read.
+    #[cfg(feature = "http")]
+    if serde_json::to_string(&with).is_ok_and(|text| text.contains("$authorization")) {
+        inline_authentications(workflow, &mut with)?;
+        let signed =
+            platform::local(crate::auth::sign_in_early(inner, &mut with, expr_ctx)).await?;
+        if let Some(descriptor) = signed {
+            expr_ctx.authorization = Some(descriptor);
+        }
+    }
     let direct = inner.functions.read().unwrap().get(&def.call).cloned();
+    let mut args = match &direct {
+        Some(invoker) if invoker.evaluates_own_arguments() => with,
+        _ => interpolate_map(inner, &Some(with), expr_ctx)?,
+    };
     if let Some(invoker) = direct {
+        inline_authentications(workflow, &mut args)?;
+        // `subscription.foreach` runs tasks, which only the engine can do.
+        let foreach = match def.call.as_str() {
+            "asyncapi" => take_foreach(&mut args)?,
+            _ => None,
+        };
+        #[cfg(feature = "http")]
+        if let Some(foreach) = &foreach {
+            if invoker.streams_subscriptions() && crate::calls::asyncapi::is_spec_shape(&args) {
+                return for_each_message(inner, workflow, foreach, &args, expr_ctx, exec_ctx).await;
+            }
+        }
         let req = FunctionRequest {
             name: def.call.clone(),
             args,
             context: expr_ctx,
         };
-        return invoker.invoke(req).await;
+        let output = invoker.invoke(req).await?;
+        return match (foreach, output) {
+            (Some(foreach), Value::Array(messages)) => {
+                foreach_items(inner, workflow, &foreach, messages, exec_ctx).await
+            }
+            (_, output) => Ok(output),
+        };
     }
 
-    if let Some(func) = resolve_function(workflow, &def.call) {
-        let mut merged = func.with.clone().unwrap_or_default();
-        for (k, v) in &args {
-            merged.insert(k.clone(), v.clone());
+    if let Some(task) = declared_function(workflow, &def.call) {
+        // A function that calls a protocol takes the caller's `with` over its own.
+        if let dsl_models::TaskDefinition::Call(func) = &task {
+            let invoker = inner.functions.read().unwrap().get(&func.call).cloned();
+            if let Some(invoker) = invoker {
+                let mut merged = func.with.clone().unwrap_or_default();
+                for (k, v) in &args {
+                    merged.insert(k.clone(), v.clone());
+                }
+                inline_authentications(workflow, &mut merged)?;
+                let req = FunctionRequest {
+                    name: func.call.clone(),
+                    args: merged,
+                    context: expr_ctx,
+                };
+                return invoker.invoke(req).await;
+            }
+            if declared_function(workflow, &func.call).is_none() && !is_resource(&func.call) {
+                return Err(crate::error::semantic_error(format!(
+                    "reusable function `{}` references unknown function `{}`",
+                    def.call, func.call
+                )));
+            }
         }
-        let invoker = inner.functions.read().unwrap().get(&func.call).cloned();
-        if let Some(invoker) = invoker {
-            let req = FunctionRequest {
-                name: func.call.clone(),
-                args: merged,
-                context: expr_ctx,
-            };
-            return invoker.invoke(req).await;
-        }
-        return Err(crate::error::semantic_error(format!(
-            "reusable function `{}` references unknown function `{}`",
-            def.call, func.call
-        )));
+        return Box::pin(run_function(
+            inner, workflow, &def.call, &task, args, exec_ctx, false,
+        ))
+        .await;
+    }
+
+    if let Some((endpoint, configured)) = function_endpoint(inner, workflow, &def.call)? {
+        let mut resource = HashMap::from([("endpoint".to_string(), endpoint)]);
+        inline_authentications(workflow, &mut resource)?;
+        let resource = serde_json::json!(resource);
+        let text = match resource["endpoint"]
+            .as_str()
+            .and_then(|uri| uri.strip_prefix("file://"))
+        {
+            // The runtime's own catalog is the embedder's choice, so reading
+            // it needs no leave that reading a workflow's choice would.
+            Some(path) if configured => std::fs::read_to_string(path).map_err(|error| {
+                crate::error::communication_error(500, format!("cannot read `{path}`: {error}"))
+            })?,
+            _ => platform::local(read_resource(inner, &resource, expr_ctx)).await?,
+        };
+        let task: dsl_models::TaskDefinition = serde_yaml::from_str(&text).map_err(|error| {
+            crate::error::semantic_error(format!("`{}` is not a function: {error}", def.call))
+        })?;
+        return Box::pin(run_function(
+            inner, workflow, &def.call, &task, args, exec_ctx, true,
+        ))
+        .await;
     }
 
     Err(crate::error::semantic_error(format!(
         "unknown function `{}`",
         def.call
     )))
+}
+
+/// Removes `subscription.foreach` from a call's arguments.
+fn take_foreach(
+    args: &mut HashMap<String, Value>,
+) -> Result<Option<ListenForeachDef>, WorkflowError> {
+    let Some(foreach) = args
+        .get_mut("subscription")
+        .and_then(Value::as_object_mut)
+        .and_then(|subscription| subscription.remove("foreach"))
+    else {
+        return Ok(None);
+    };
+    let foreach: dsl_models::SubscriptionIteratorDefinition = serde_json::from_value(foreach)
+        .map_err(|error| {
+            crate::error::semantic_error(format!("invalid `subscription.foreach`: {error}"))
+        })?;
+    crate::compile::compile_foreach(&foreach, "/subscription/foreach", None).map(Some)
+}
+
+/// The function `use.functions` declares under `name`.
+fn declared_function(
+    workflow: &CompiledWorkflow,
+    name: &str,
+) -> Option<dsl_models::TaskDefinition> {
+    workflow
+        .components
+        .as_ref()?
+        .functions
+        .as_ref()?
+        .get(name)
+        .cloned()
+}
+
+/// Whether a function name is the address of its definition.
+fn is_resource(call: &str) -> bool {
+    ["http://", "https://", "file://"]
+        .iter()
+        .any(|scheme| call.starts_with(scheme))
+        || call.contains('@')
+}
+
+/// Where the definition of a function is: at its URL, or in a catalog for
+/// `name:version@catalog`. The flag says the address is in the runtime's own
+/// default catalog rather than one the workflow named.
+fn function_endpoint(
+    inner: &RuntimeInner,
+    workflow: &CompiledWorkflow,
+    call: &str,
+) -> Result<Option<(Value, bool)>, WorkflowError> {
+    if !is_resource(call) {
+        return Ok(None);
+    }
+    if call.contains("://") {
+        return Ok(Some((Value::String(raw_url(call)), false)));
+    }
+    let parts = call
+        .rsplit_once('@')
+        .and_then(|(function, catalog)| Some((function.split_once(':')?, catalog)));
+    let Some(((name, version), catalog)) = parts else {
+        return Ok(None);
+    };
+    let plain = |part: &str| !part.is_empty() && !part.contains(['/', '\\']) && part != "..";
+    if !plain(name) || !plain(version) {
+        return Err(crate::error::semantic_error(format!(
+            "`{call}` is not `name:version@catalog`"
+        )));
+    }
+    let declared = workflow
+        .components
+        .as_ref()
+        .and_then(|components| components.catalogs.as_ref())
+        .and_then(|catalogs| catalogs.get(catalog));
+    // A workflow's own `default` catalog takes the place of the runtime's.
+    let (mut endpoint, configured) = match (declared, &inner.default_catalog) {
+        (Some(entry), _) => (
+            serde_json::to_value(&entry.endpoint).unwrap_or_default(),
+            false,
+        ),
+        (None, Some(root)) if catalog == "default" => (Value::String(root.clone()), true),
+        _ => {
+            return Err(crate::error::semantic_error(format!(
+                "catalog `{catalog}` is not declared"
+            )))
+        }
+    };
+    let root = endpoint
+        .as_str()
+        .or_else(|| endpoint["uri"].as_str())
+        .unwrap_or_default();
+    let uri = format!(
+        "{}/functions/{name}/{version}/function.yaml",
+        raw_url(root.trim_end_matches('/'))
+    );
+    match endpoint.as_object_mut() {
+        Some(object) => {
+            object.insert("uri".to_string(), Value::String(uri));
+        }
+        None => endpoint = Value::String(uri),
+    }
+    Ok(Some((endpoint, configured)))
+}
+
+/// The machine readable form of a GitHub or GitLab address.
+fn raw_url(url: &str) -> String {
+    let parts = |prefix: &str| {
+        let mut parts = url.strip_prefix(prefix)?.splitn(4, '/');
+        let (owner, repository) = (parts.next()?, parts.next()?);
+        Some((owner, repository, parts.next(), parts.next()))
+    };
+    if let Some((owner, repository, view, rest)) = parts("https://github.com/") {
+        let base = format!("https://raw.githubusercontent.com/{owner}/{repository}");
+        return match (view, rest) {
+            (None | Some(""), _) => format!("{base}/HEAD"),
+            (Some("tree" | "blob"), Some(rest)) => format!("{base}/{rest}"),
+            _ => url.to_string(),
+        };
+    }
+    if url.starts_with("https://gitlab.com/") {
+        if url.contains("/-/") {
+            return url
+                .replace("/-/tree/", "/-/raw/")
+                .replace("/-/blob/", "/-/raw/");
+        }
+        if url.matches('/').count() == 4 {
+            return format!("{url}/-/raw/HEAD");
+        }
+    }
+    url.to_string()
+}
+
+/// How many functions may call one another.
+const FUNCTION_DEPTH: usize = 8;
+
+/// Runs a function's definition as a task whose input is the call's `with`.
+///
+/// A function read from somewhere else is not trusted with the workflow's
+/// secrets, context or reusable components.
+async fn run_function(
+    inner: &Arc<RuntimeInner>,
+    workflow: &Arc<CompiledWorkflow>,
+    name: &str,
+    task: &dsl_models::TaskDefinition,
+    args: HashMap<String, Value>,
+    exec_ctx: &mut ExecContext,
+    external: bool,
+) -> Result<Value, WorkflowError> {
+    if exec_ctx.function_depth >= FUNCTION_DEPTH {
+        return Err(crate::error::policy_error(format!(
+            "functions call each other more than {FUNCTION_DEPTH} deep at `{name}`"
+        )));
+    }
+    let workflow = if external {
+        let mut isolated = (**workflow).clone();
+        isolated.components = None;
+        Arc::new(isolated)
+    } else {
+        workflow.clone()
+    };
+    let compiled = crate::compile::compile_task(
+        name,
+        &format!("/use/functions/{name}"),
+        task,
+        workflow.components.as_ref(),
+    )?;
+    let mut ctx = ExecContext {
+        inner: inner.clone(),
+        execution_id: exec_ctx.execution_id.clone(),
+        context: if external {
+            Arc::new(tokio::sync::Mutex::new(Value::Object(Map::new())))
+        } else {
+            exec_ctx.context.clone()
+        },
+        secrets: if external {
+            HashMap::new()
+        } else {
+            exec_ctx.secrets.clone()
+        },
+        workflow_descriptor: if external {
+            Value::Object(Map::new())
+        } else {
+            exec_ctx.workflow_descriptor.clone()
+        },
+        runtime_descriptor: exec_ctx.runtime_descriptor.clone(),
+        // `then: end` in a function ends the function, not the workflow.
+        ended: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        timeout: exec_ctx.timeout,
+        cancel: exec_ctx.cancel.clone(),
+        loop_vars: Map::new(),
+        apply_extensions: exec_ctx.apply_extensions,
+        scope_exited: false,
+        function_depth: exec_ctx.function_depth + 1,
+    };
+    let input = Value::Object(args.into_iter().collect());
+    exec_scope(
+        inner,
+        &workflow,
+        std::slice::from_ref(&compiled),
+        &mut ctx,
+        &input,
+        None,
+    )
+    .await
+}
+
+/// Writes out the `use.authentications` policies that a call refers to by name.
+fn inline_authentications(
+    workflow: &CompiledWorkflow,
+    args: &mut HashMap<String, Value>,
+) -> Result<(), WorkflowError> {
+    #[cfg(feature = "http")]
+    {
+        let declared = workflow
+            .components
+            .as_ref()
+            .and_then(|components| components.authentications.as_ref());
+        let declared = serde_json::to_value(declared).unwrap_or_default();
+        let declared = declared.as_object().cloned().unwrap_or_default();
+        crate::auth::inline_references(args, &declared)?;
+    }
+    #[cfg(not(feature = "http"))]
+    let _ = (workflow, args);
+    Ok(())
+}
+
+/// A `run` process with its expressions evaluated.
+enum Job {
+    Shell {
+        command: String,
+        arguments: Vec<String>,
+        environment: HashMap<String, String>,
+        stdin: Option<String>,
+        directory: Option<String>,
+    },
+    Script {
+        language: String,
+        code: String,
+        arguments: Vec<String>,
+        environment: HashMap<String, String>,
+        stdin: Option<String>,
+        input: Value,
+    },
+    Container(ows_core::ContainerSpec),
+    Workflow(Arc<CompiledWorkflow>, Value),
 }
 
 /// The `run` task.
@@ -884,39 +1319,71 @@ async fn task_run(
     expr_ctx: &ExpressionContext,
     exec_ctx: &mut ExecContext,
 ) -> Result<Value, WorkflowError> {
-    if !def.await_ {
-        return Ok(task_input.clone());
-    }
-
-    let result = match &def.process {
-        RunProcess::Shell(shell) => {
-            let command = interpolate_string(inner, &shell.command, expr_ctx)?;
-            let args = interpolate_strings(inner, &shell.arguments, expr_ctx)?;
-            let stdin = interpolate_opt_string(inner, shell.stdin.as_ref(), expr_ctx)?;
-            let env = interpolate_env(inner, &shell.environment, expr_ctx)?;
-            inner
-                .process
-                .run_shell(&command, &args, &env, stdin)
-                .await?
-        }
+    let job = match &def.process {
+        RunProcess::Shell(shell) => Job::Shell {
+            command: interpolate_string(inner, &shell.command, expr_ctx)?,
+            arguments: interpolate_strings(inner, &shell.arguments, expr_ctx)?,
+            environment: interpolate_env(inner, &shell.environment, expr_ctx)?,
+            stdin: stdin_text(inner, shell.stdin.as_ref(), expr_ctx)?,
+            directory: interpolate_opt_string(inner, shell.directory.as_ref(), expr_ctx)?,
+        },
         RunProcess::Script(script) => {
-            let code = interpolate_string(inner, &script.code, expr_ctx)?;
-            let args = interpolate_strings(inner, &script.arguments, expr_ctx)?;
-            let stdin = interpolate_opt_string(inner, script.stdin.as_ref(), expr_ctx)?;
-            let env = interpolate_env(inner, &script.environment, expr_ctx)?;
-            inner
-                .process
-                .run_script(&script.language, &code, &args, &env, stdin)
-                .await?
+            let code = match &script.source {
+                Some(source) if script.code.is_empty() => {
+                    platform::local(read_resource(inner, source, expr_ctx)).await?
+                }
+                _ => interpolate_string(inner, &script.code, expr_ctx)?,
+            };
+            let code = if script.variables.is_empty() {
+                code
+            } else {
+                let variables = script
+                    .variables
+                    .iter()
+                    .map(|(name, value)| {
+                        Ok((name.clone(), deep_interpolate(inner, value, expr_ctx)?))
+                    })
+                    .collect::<Result<_, WorkflowError>>()?;
+                crate::process::with_variables(&script.language, &code, &variables)?
+            };
+            Job::Script {
+                language: script.language.clone(),
+                code,
+                arguments: interpolate_strings(inner, &script.arguments, expr_ctx)?,
+                environment: interpolate_env(inner, &script.environment, expr_ctx)?,
+                stdin: stdin_text(inner, script.stdin.as_ref(), expr_ctx)?,
+                input: task_input.clone(),
+            }
         }
         RunProcess::Container(container) => {
-            let args = interpolate_strings(inner, &container.arguments, expr_ctx)?;
-            let stdin = interpolate_opt_string(inner, container.stdin.as_ref(), expr_ctx)?;
-            let env = interpolate_env(inner, &container.environment, expr_ctx)?;
-            inner
-                .process
-                .run_container(&container.image, &args, &env, stdin)
-                .await?
+            let volumes = container
+                .volumes
+                .iter()
+                .map(|(host, target)| {
+                    Ok((
+                        interpolate_string(inner, host, expr_ctx)?,
+                        interpolate_string(inner, target, expr_ctx)?,
+                    ))
+                })
+                .collect::<Result<_, WorkflowError>>()?;
+            Job::Container(ows_core::ContainerSpec {
+                image: container.image.clone(),
+                name: interpolate_opt_string(inner, container.name.as_ref(), expr_ctx)?,
+                command: interpolate_opt_string(inner, container.command.as_ref(), expr_ctx)?,
+                ports: container.ports.clone(),
+                volumes,
+                environment: interpolate_env(inner, &container.environment, expr_ctx)?,
+                arguments: interpolate_strings(inner, &container.arguments, expr_ctx)?,
+                stdin: stdin_text(inner, container.stdin.as_ref(), expr_ctx)?,
+                lifetime: match (&container.lifetime, &container.after_expression) {
+                    (Some((cleanup, _)), Some(expression)) => Some((
+                        cleanup.clone(),
+                        Some(evaluate_duration(inner, expression, expr_ctx)?),
+                    )),
+                    (lifetime, _) => lifetime.clone(),
+                },
+                pull_policy: container.pull_policy.clone(),
+            })
         }
         RunProcess::Workflow(wf) => {
             let input = interpolate_value(inner, wf.input.as_ref(), expr_ctx)?;
@@ -924,18 +1391,146 @@ async fn task_run(
             let sub = inner.workflow(&key).ok_or_else(|| {
                 crate::error::runtime_error(format!("sub-workflow `{key}` is not registered"))
             })?;
-            let sub_cancel = exec_ctx.cancel.clone();
-            return crate::engine::execute(
-                inner.clone(),
-                sub,
-                input.unwrap_or(Value::Null),
-                sub_cancel,
-            )
-            .await;
+            Job::Workflow(sub, input.unwrap_or(Value::Null))
         }
     };
 
-    Ok(process_output(&result, def.return_))
+    let running = start_job(inner.clone(), job, def.return_, exec_ctx.cancel.clone());
+    if def.await_ {
+        return running.await;
+    }
+    // Not awaited: the process carries on, and the task passes its input along.
+    platform::spawn(async move {
+        if let Err(error) = running.await {
+            tracing::warn!(%error, "a process that was not awaited failed");
+        }
+    });
+    Ok(task_input.clone())
+}
+
+fn start_job(
+    inner: Arc<RuntimeInner>,
+    job: Job,
+    return_: RunReturn,
+    cancel: Arc<crate::runtime::Cancellation>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, WorkflowError>> + Send>> {
+    Box::pin(async move {
+        let result = match job {
+            Job::Shell {
+                command,
+                arguments,
+                environment,
+                stdin,
+                directory,
+            } => {
+                inner
+                    .process
+                    .run_shell_in(
+                        directory.as_deref(),
+                        &command,
+                        &arguments,
+                        &environment,
+                        stdin,
+                    )
+                    .await?
+            }
+            Job::Script {
+                language,
+                code,
+                arguments,
+                environment,
+                stdin,
+                input,
+            } => {
+                let value = inner
+                    .process
+                    .evaluate_script(&language, &code, &arguments, &environment, &input)
+                    .await?;
+                if let Some(value) = value {
+                    return Ok(value);
+                }
+                inner
+                    .process
+                    .run_script(&language, &code, &arguments, &environment, stdin)
+                    .await?
+            }
+            Job::Container(spec) => inner.process.run_container_spec(&spec).await?,
+            Job::Workflow(sub, input) => {
+                return crate::engine::execute(inner.clone(), sub, input, cancel).await;
+            }
+        };
+        Ok(process_output(&result, return_))
+    })
+}
+
+/// What a process reads from standard input. An expression may yield any value;
+/// anything but text is written as JSON.
+fn stdin_text(
+    inner: &Arc<RuntimeInner>,
+    source: Option<&String>,
+    expr_ctx: &ExpressionContext,
+) -> Result<Option<String>, WorkflowError> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    Ok(Some(
+        match eval_interpolation(inner, &Value::String(source.clone()), expr_ctx)? {
+            Value::String(text) => text,
+            other => other.to_string(),
+        },
+    ))
+}
+
+/// The text of an external resource, such as a script's `source`.
+async fn read_resource(
+    inner: &Arc<RuntimeInner>,
+    resource: &Value,
+    expr_ctx: &ExpressionContext,
+) -> Result<String, WorkflowError> {
+    let endpoint = &resource["endpoint"];
+    let uri = endpoint
+        .as_str()
+        .or_else(|| endpoint["uri"].as_str())
+        .ok_or_else(|| crate::error::semantic_error("a resource requires an `endpoint`"))?;
+    let uri = interpolate_string(inner, uri, expr_ctx)?;
+    if let Some(path) = uri.strip_prefix("file://") {
+        if !inner.policy.allow_file_access {
+            return Err(crate::error::policy_error(format!(
+                "reading `{uri}` is not allowed; set RuntimePolicy::allow_file_access"
+            )));
+        }
+        return std::fs::read_to_string(path).map_err(|error| {
+            crate::error::communication_error(500, format!("cannot read `{uri}`: {error}"))
+        });
+    }
+    #[cfg(feature = "http")]
+    {
+        crate::service::enforce_network_policy(inner, &uri)?;
+        let client = reqwest::Client::new();
+        let response = crate::auth::send(
+            inner,
+            &client,
+            client.get(&uri),
+            endpoint.get("authentication"),
+            expr_ctx,
+            "fetching a resource",
+        )
+        .await?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(crate::error::communication_error(
+                status,
+                format!("fetching `{uri}` returned status {status}"),
+            ));
+        }
+        response.text().await.map_err(|error| {
+            crate::error::communication_error(status, format!("cannot read `{uri}`: {error}"))
+        })
+    }
+    #[cfg(not(feature = "http"))]
+    Err(crate::error::semantic_error(format!(
+        "reading `{uri}` needs the `http` feature"
+    )))
 }
 
 fn process_output(result: &ows_core::ProcessResult, return_: RunReturn) -> Value {
@@ -960,16 +1555,22 @@ fn process_output(result: &ows_core::ProcessResult, return_: RunReturn) -> Value
 async fn task_wait(
     inner: &Arc<RuntimeInner>,
     def: &WaitDef,
+    task_input: &Value,
+    expr_ctx: &ExpressionContext,
     exec_ctx: &ExecContext,
 ) -> Result<Value, WorkflowError> {
-    let _ = inner;
+    let duration = match &def.expression {
+        Some(expression) => evaluate_duration(inner, expression, expr_ctx)?,
+        None => def.duration,
+    };
     if exec_ctx.cancel.is_cancelled() {
         return Err(WorkflowError::cancelled().with_execution(exec_ctx.execution_id.clone()));
     }
-    let sleep = exec_ctx.inner.clock.sleep(def.duration);
+    let sleep = exec_ctx.inner.clock.sleep(duration);
     tokio::pin!(sleep);
     tokio::select! {
-        _ = &mut sleep => Ok(Value::Null),
+        // Waiting changes nothing: the input passes through.
+        _ = &mut sleep => Ok(task_input.clone()),
         _ = exec_ctx.cancel.notified() => {
             Err(WorkflowError::cancelled().with_execution(exec_ctx.execution_id.clone()))
         }
@@ -977,6 +1578,21 @@ async fn task_wait(
 }
 
 // ---- helpers ----
+
+/// Evaluates a runtime expression that yields a duration.
+pub(crate) fn evaluate_duration(
+    inner: &Arc<RuntimeInner>,
+    expression: &str,
+    expr_ctx: &ExpressionContext,
+) -> Result<Duration, WorkflowError> {
+    let value = eval_interpolation(inner, &Value::String(expression.to_string()), expr_ctx)?;
+    serde_json::from_value(value.clone())
+        .ok()
+        .and_then(|duration| crate::ir::resolve_duration(&duration).ok().flatten())
+        .ok_or_else(|| {
+            crate::error::expression_error(format!("`{expression}` yields no duration: {value}"))
+        })
+}
 
 fn resolve_error_ref(
     _inner: &Arc<RuntimeInner>,
@@ -989,21 +1605,6 @@ fn resolve_error_ref(
         .and_then(|c| c.errors.as_ref())
         .and_then(|m| m.get(name))
         .cloned()
-}
-
-fn resolve_function(
-    workflow: &Arc<CompiledWorkflow>,
-    name: &str,
-) -> Option<crate::dsl_models::CallTaskDefinition> {
-    workflow
-        .components
-        .as_ref()
-        .and_then(|c| c.functions.as_ref())
-        .and_then(|m| m.get(name))
-        .and_then(|task| match task {
-            crate::dsl_models::TaskDefinition::Call(c) => Some(c.clone()),
-            _ => None,
-        })
 }
 
 fn interpolate_map(
@@ -1208,6 +1809,7 @@ mod tests {
             attempt_count: None,
             attempt_duration: None,
             retry_duration: None,
+            expressions: Default::default(),
         }
     }
 
@@ -1224,6 +1826,35 @@ mod tests {
         assert_eq!(process_output(&r, RunReturn::None), Value::Null);
         let all = process_output(&r, RunReturn::All);
         assert_eq!(all["code"], json!(3));
+    }
+
+    #[test]
+    fn repository_pages_become_raw_files() {
+        for (page, raw) in [
+            (
+                "https://github.com/o/r/blob/main/functions/f/1.0.0/function.yaml",
+                "https://raw.githubusercontent.com/o/r/main/functions/f/1.0.0/function.yaml",
+            ),
+            (
+                "https://github.com/o/r/tree/main",
+                "https://raw.githubusercontent.com/o/r/main",
+            ),
+            (
+                "https://github.com/o/r",
+                "https://raw.githubusercontent.com/o/r/HEAD",
+            ),
+            (
+                "https://gitlab.com/o/r",
+                "https://gitlab.com/o/r/-/raw/HEAD",
+            ),
+            (
+                "https://gitlab.com/o/r/-/tree/main",
+                "https://gitlab.com/o/r/-/raw/main",
+            ),
+            ("https://example.com/catalog", "https://example.com/catalog"),
+        ] {
+            assert_eq!(raw_url(page), raw, "{page}");
+        }
     }
 
     #[test]
@@ -1315,6 +1946,7 @@ mod tests {
             loop_vars: Default::default(),
             apply_extensions: true,
             scope_exited: false,
+            function_depth: 0,
         };
         let retry = retry_policy(Some("true"), None, None, Backoff::Constant);
         assert!(retryable(&inner, &retry, &err, &ctx, &ec).unwrap());
@@ -1344,6 +1976,7 @@ mod tests {
             loop_vars: Default::default(),
             apply_extensions: true,
             scope_exited: false,
+            function_depth: 0,
         };
         let catch = CatchDef {
             filter: Some([("status".to_string(), json!(500))].into_iter().collect()),
@@ -1382,6 +2015,7 @@ mod tests {
             loop_vars: Default::default(),
             apply_extensions: true,
             scope_exited: false,
+            function_depth: 0,
         };
         let catch = CatchDef {
             filter: None,
@@ -1460,6 +2094,7 @@ do:
             input: Default::default(),
             output: Default::default(),
             timeout: None,
+            timeout_expression: None,
             evaluate: crate::ir::EvalConfig::default(),
             secrets: vec![],
             components: Some(
@@ -1497,7 +2132,7 @@ do:
         let inner = inner();
         assert!(resolve_error_ref(&inner, &wf, "myErr").is_some());
         assert!(resolve_error_ref(&inner, &wf, "nope").is_none());
-        assert!(resolve_function(&wf, "fn").is_some());
-        assert!(resolve_function(&wf, "nope").is_none());
+        assert!(declared_function(&wf, "fn").is_some());
+        assert!(declared_function(&wf, "nope").is_none());
     }
 }

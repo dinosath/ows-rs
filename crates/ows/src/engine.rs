@@ -22,6 +22,23 @@ use crate::ir::*;
 use crate::runtime::{Cancellation, RuntimeInner};
 use crate::tasks;
 
+tokio::task_local! {
+    /// How the task being run signed its request, for `$authorization`.
+    static SIGNED_AS: std::cell::RefCell<Option<Value>>;
+}
+
+/// The authorization descriptor of an `Authorization` header value.
+pub(crate) fn authorization_descriptor(header: &str) -> Value {
+    let (scheme, parameter) = header.split_once(' ').unwrap_or((header, ""));
+    serde_json::json!({ "scheme": scheme, "parameter": parameter })
+}
+
+/// Records how the running task signed a request.
+#[cfg_attr(not(feature = "http"), allow(dead_code))]
+pub(crate) fn note_authorization(header: &str) {
+    let _ = SIGNED_AS.try_with(|slot| *slot.borrow_mut() = Some(authorization_descriptor(header)));
+}
+
 /// A flow directive produced by a task.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FlowDirective {
@@ -81,6 +98,8 @@ pub(crate) struct ExecContext {
     /// Set when the current scope exits via an `exit` flow directive. Used by
     /// extensions to short-circuit the extended task.
     pub scope_exited: bool,
+    /// How many functions deep the execution is.
+    pub function_depth: usize,
 }
 
 impl ExecContext {
@@ -181,6 +200,26 @@ pub(crate) async fn execute_with(
     cancel: Arc<Cancellation>,
     options: ExecutionOptions,
 ) -> Result<Value, WorkflowError> {
+    let javascript = workflow
+        .definition
+        .evaluate
+        .as_ref()
+        .is_some_and(|evaluate| crate::language::is_javascript_name(&evaluate.language));
+    // Boxed so a sub-workflow adds little to the caller's stack.
+    crate::language::scoped(
+        javascript,
+        Box::pin(execute_scoped(inner, workflow, raw_input, cancel, options)),
+    )
+    .await
+}
+
+async fn execute_scoped(
+    inner: Arc<RuntimeInner>,
+    workflow: Arc<CompiledWorkflow>,
+    raw_input: Value,
+    cancel: Arc<Cancellation>,
+    options: ExecutionOptions,
+) -> Result<Value, WorkflowError> {
     let execution_id = options
         .execution_id
         .clone()
@@ -209,6 +248,7 @@ pub(crate) async fn execute_with(
         loop_vars: Map::new(),
         apply_extensions: true,
         scope_exited: false,
+        function_depth: 0,
     };
 
     let wf_ref = ows_observability::WorkflowRef {
@@ -246,16 +286,41 @@ pub(crate) async fn execute_with(
         started_at,
     };
     let outcome = async {
-        let scope_output = exec_scope(
-            &inner,
-            &workflow,
-            &workflow.tasks,
-            &mut ctx,
-            &scope_input,
-            Some(&checkpoint),
-        )
-        .await?;
-        apply_workflow_output(&inner, &workflow, &ctx, scope_output).await
+        // A timeout that an expression gives can only be enforced from here,
+        // once there is an input to evaluate it on.
+        let limit = match &workflow.timeout_expression {
+            Some(expression) => {
+                let expr_ctx = ExpressionContext {
+                    context: ctx.context_value_sync(),
+                    input: scope_input.clone(),
+                    secrets: ctx.secrets.clone(),
+                    workflow: Some(ctx.workflow_descriptor.clone()),
+                    runtime: Some(ctx.runtime_descriptor.clone()),
+                    ..ExpressionContext::default()
+                };
+                Some(tasks::evaluate_duration(&inner, expression, &expr_ctx)?)
+            }
+            None => None,
+        };
+        ctx.timeout = limit.or(ctx.timeout);
+        let scope = async {
+            let scope_output = exec_scope(
+                &inner,
+                &workflow,
+                &workflow.tasks,
+                &mut ctx,
+                &scope_input,
+                Some(&checkpoint),
+            )
+            .await?;
+            apply_workflow_output(&inner, &workflow, &ctx, scope_output).await
+        };
+        match limit {
+            Some(limit) => crate::platform::timeout(limit, scope)
+                .await
+                .map_err(|_| WorkflowError::timeout(None))?,
+            None => scope.await,
+        }
     }
     .await;
 
@@ -492,11 +557,28 @@ pub(crate) fn exec_scope<'a>(
             }
 
             let task = &tasks[index];
-            let task_timeout = task.timeout.or(ctx.timeout);
+            let task_timeout = match &task.timeout_expression {
+                Some(expression) => {
+                    let expr_ctx = ExpressionContext {
+                        context: ctx.context_value().await,
+                        input: input.clone(),
+                        secrets: ctx.secrets.clone(),
+                        workflow: Some(ctx.workflow_descriptor.clone()),
+                        runtime: Some(ctx.runtime_descriptor.clone()),
+                        extra_vars: ctx.loop_vars.clone(),
+                        ..ExpressionContext::default()
+                    };
+                    Some(tasks::evaluate_duration(inner, expression, &expr_ctx)?)
+                }
+                None => task.timeout.or(ctx.timeout),
+            };
 
             let result = if let Some(dur) = task_timeout {
-                match tokio::time::timeout(dur, exec_task(inner, workflow, task, &mut input, ctx))
-                    .await
+                match crate::platform::timeout(
+                    dur,
+                    exec_task(inner, workflow, task, &mut input, ctx),
+                )
+                .await
                 {
                     Ok(res) => res,
                     Err(_elapsed) => {
@@ -556,8 +638,33 @@ pub(crate) fn exec_scope<'a>(
     })
 }
 
-/// Executes a single task through the full OWS data-flow pipeline.
+/// Executes a single task, telling the observer about it.
 pub(crate) fn exec_task<'a>(
+    inner: &'a Arc<RuntimeInner>,
+    workflow: &'a Arc<CompiledWorkflow>,
+    task: &'a CompiledTask,
+    raw_input: &'a mut Value,
+    ctx: &'a mut ExecContext,
+) -> BoxFut<'a, Result<TaskExec, WorkflowError>> {
+    let Some(observer) = inner.observer.clone() else {
+        return exec_task_unobserved(inner, workflow, task, raw_input, ctx);
+    };
+    Box::pin(async move {
+        let id = inner.next_task_id();
+        observer.task_started(crate::observer::TaskStart {
+            id,
+            name: &task.name,
+            reference: &task.reference,
+            input: raw_input,
+        });
+        let result = exec_task_unobserved(inner, workflow, task, raw_input, ctx).await;
+        observer.task_finished(id, result.as_ref().map(|executed| &executed.output));
+        result
+    })
+}
+
+/// Executes a single task through the full OWS data-flow pipeline.
+fn exec_task_unobserved<'a>(
     inner: &'a Arc<RuntimeInner>,
     workflow: &'a Arc<CompiledWorkflow>,
     task: &'a CompiledTask,
@@ -627,8 +734,26 @@ pub(crate) fn exec_task<'a>(
         let (raw_output, task_directive) = if skip_body {
             (task_input.clone(), None)
         } else {
-            let dispatched =
-                tasks::dispatch(inner, workflow, task, &task_input, &mut expr_ctx, ctx).await?;
+            let (dispatched, signed_as) = SIGNED_AS
+                .scope(std::cell::RefCell::new(None), async {
+                    // Boxed to keep each level of nested tasks small on the stack.
+                    let dispatched = Box::pin(tasks::dispatch(
+                        inner,
+                        workflow,
+                        task,
+                        &task_input,
+                        &mut expr_ctx,
+                        ctx,
+                    ))
+                    .await;
+                    (dispatched, SIGNED_AS.with(|slot| slot.borrow_mut().take()))
+                })
+                .await;
+            let dispatched = dispatched?;
+            // `output.as` and `export.as` see how the task signed in.
+            if signed_as.is_some() {
+                expr_ctx.authorization = signed_as;
+            }
             (dispatched.output, dispatched.directive)
         };
 
@@ -780,7 +905,7 @@ pub(crate) fn eval_expr(
         .compiled_expression(source)
         .map_err(|e| to_expression_error(e, task))?;
     inner
-        .expression
+        .engine()
         .evaluate(&compiled, input, vars)
         .map_err(|e| to_expression_error(e, task))
 }
@@ -794,7 +919,7 @@ pub(crate) fn eval_interpolation(
     let vars = ctx.as_variable_map();
     match value {
         Value::String(s) => inner
-            .expression
+            .engine()
             .evaluate_interpolation(s, &ctx.input, &vars)
             .map_err(|e| to_expression_error(e, None)),
         other => Ok(other.clone()),

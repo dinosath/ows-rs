@@ -30,9 +30,9 @@ pub use runtime::{
 };
 pub use secret::{EmptySecretResolver, EnvSecretResolver, MapSecretResolver, SecretResolver};
 pub use service::{
-    EventConsumer, EventMessage, EventPublisher, EventSubscription, NoopEventConsumer,
-    NullEventPublisher, ProcessResult, ProcessRunner, ServiceInvoker, ServiceRequest,
-    ServiceResponse, TaskOutcome, TaskResult,
+    ContainerSpec, EventConsumer, EventMessage, EventPublisher, EventSubscription,
+    NoopEventConsumer, NullEventPublisher, ProcessResult, ProcessRunner, ServiceInvoker,
+    ServiceRequest, ServiceResponse, TaskOutcome, TaskResult,
 };
 pub use store::{ExecutionRecord, ExecutionStore, InMemoryExecutionStore, StoredEvent};
 pub use uuid::{

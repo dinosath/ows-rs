@@ -5,6 +5,8 @@ Audit baseline: the repository at the current revision, using the pinned
 used by the crate. The official SDK is the schema source for the Rust model;
 the runtime adds semantic validation and execution behavior around it.
 
+For the current gaps, `specification-coverage.md` is the more recent record.
+
 Status meanings: **Supported** is implemented and covered by automated tests;
 **Partial** means a defined subset or an opt-in adapter is implemented;
 **Missing** means it is not implemented in this repository.
@@ -25,9 +27,9 @@ Status meanings: **Supported** is implemented and covered by automated tests;
 | Emit task | CloudEvent construction and publication | broker adapters are separate crates/traits | — | `more_tasks.rs`, `ows-events` tests | |
 | Listen task | one/any/all, filters, correlation, until, foreach | external brokers require an `EventConsumer` implementation | — | `listen_*.rs`, event unit tests | |
 | Wait task | duration parsing and async waiting | cancellation/clock behavior is adapter-driven | — | `more_tasks.rs`, clock tests | |
-| Call task | generic invoker plus HTTP, OpenAPI, gRPC, AsyncAPI, A2A, MCP adapters | network and protocol support is opt-in/policy controlled; some authentication schemes are not applied | — | `http*.rs`, `protocol_adapters.rs`, service tests | The runtime itself remains generic; adapters implement calls. |
-| Run task | workflow subflow, shell/script/container process interfaces | process execution is deny-by-default; `run.return` is not represented by the pinned SDK model | full process return selection | `more_tasks.rs`, `process_run.rs` | Shell/container execution is deliberately an adapter concern. |
-| Runtime expressions | sandboxed jq subset, variables, interpolation, conditions, selectors, filters, cached compilation | JavaScript language is recognized by the model but rejected as unsupported | full jq language and JS evaluator | expression unit/property tests; runtime expression regression | Invalid expression sources are now rejected before execution with JSON-pointer location. |
+| Call task | generic invoker plus HTTP, OpenAPI, gRPC, AsyncAPI, A2A, MCP adapters | network and protocol support is opt-in/policy controlled | — | `http*.rs`, `protocol_adapters.rs`, service tests | The runtime itself remains generic; adapters implement calls. |
+| Run task | workflow subflow, shell/script/container process interfaces | process execution is deny-by-default | — | `more_tasks.rs`, `process_run.rs` | Shell/container execution is deliberately an adapter concern. |
+| Runtime expressions | sandboxed jq subset, or JavaScript with the `js` feature; variables, interpolation, conditions, selectors, filters, cached compilation | JavaScript is native only; other languages are rejected | full jq language; JS on wasm | expression unit/property tests; runtime expression regression | Invalid expression sources are now rejected before execution with JSON-pointer location. |
 | Validation | required fields, DSL version, identifiers, duplicate names, targets, switch shape, nested scopes, reachability | structural schema validation remains mostly delegated to serde/upstream SDK | complete official JSON Schema diagnostics and every semantic rule | DSL validator tests; CLI validate tests | `Runtime::compile` is the mandatory validation boundary for the ergonomic API. |
 | Lifecycle | running, completed, faulted, cancelled, waiting/pending phase types | pending/waiting/suspended are represented in core but the in-memory run path only emits running and terminal phases | server lifecycle management | core phase tests; runtime behavior tests | Hosting, persistence, scheduling, and monitoring are intentionally outside the core runtime API. |
 | Sub-workflows | `run.workflow` lookup and execution through registered compiled workflows | referenced workflows must be registered in the runtime | dynamic deployment/version resolution | `more_tasks.rs` | No registry service or deployment behavior is implied. |

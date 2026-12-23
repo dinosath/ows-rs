@@ -23,7 +23,7 @@ use crate::runtime::{Cancellation, Runtime};
 pub struct ScheduleSet {
     pub(crate) cancel: Arc<Cancellation>,
     pub(crate) triggered: Arc<AtomicUsize>,
-    handles: Vec<tokio::task::JoinHandle<()>>,
+    handles: Vec<crate::platform::JoinHandle<()>>,
 }
 
 impl ScheduleSet {
@@ -77,12 +77,16 @@ impl Runtime {
             let guard = self.inner.workflows.lock().unwrap();
             guard.values().cloned().collect()
         };
-
+        // Work out every schedule first, so a bad one starts none of them.
+        let mut schedules = Vec::new();
         for workflow in workflows {
-            let Some(schedule) = workflow.schedule.clone() else {
-                continue;
-            };
+            if let Some(schedule) = workflow.schedule.clone() {
+                let schedule = self.evaluated_schedule(&workflow, schedule)?;
+                schedules.push((workflow, schedule));
+            }
+        }
 
+        for (workflow, schedule) in schedules {
             // Let the configured scheduler observe the registration.
             let execution = ScheduledExecution {
                 trigger: schedule.trigger.clone(),
@@ -101,8 +105,8 @@ impl Runtime {
             let runtime = self.clone();
             let cancel = cancel.clone();
             let triggered = triggered.clone();
-            handles.push(tokio::spawn(async move {
-                run_schedule(runtime, workflow, schedule.trigger, cancel, triggered).await;
+            handles.push(crate::platform::spawn(async move {
+                run_schedule(runtime, workflow, schedule, cancel, triggered).await;
             }));
         }
 
@@ -114,15 +118,55 @@ impl Runtime {
     }
 }
 
+impl Runtime {
+    /// A schedule with its interval worked out, if that is an expression.
+    fn evaluated_schedule(
+        &self,
+        workflow: &CompiledWorkflow,
+        mut schedule: crate::ir::CompiledSchedule,
+    ) -> Result<crate::ir::CompiledSchedule, WorkflowError> {
+        let Some(expression) = &schedule.expression else {
+            return Ok(schedule);
+        };
+        // There is no input yet: only the workflow and the runtime are known.
+        let context = ows_core::ExpressionContext {
+            workflow: Some(json!({
+                "definition": serde_json::to_value(&workflow.definition).unwrap_or(Value::Null),
+            })),
+            runtime: Some(self.inner.runtime_info.to_value()),
+            ..Default::default()
+        };
+        let javascript = workflow
+            .definition
+            .evaluate
+            .as_ref()
+            .is_some_and(|evaluate| crate::language::is_javascript_name(&evaluate.language));
+        let interval = crate::language::within(javascript, || {
+            crate::tasks::evaluate_duration(&self.inner, expression, &context)
+        })?;
+        if interval.is_zero() {
+            return Err(crate::error::expression_error(format!(
+                "`{expression}` yields an empty schedule interval"
+            )));
+        }
+        match &mut schedule.trigger {
+            ScheduleTrigger::Every(every) => *every = interval,
+            ScheduleTrigger::After(after) => *after = interval,
+            _ => {}
+        }
+        Ok(schedule)
+    }
+}
+
 /// Runs a single schedule trigger loop until cancelled.
 async fn run_schedule(
     runtime: Runtime,
     workflow: Arc<CompiledWorkflow>,
-    trigger: ScheduleTrigger,
+    schedule: crate::ir::CompiledSchedule,
     cancel: Arc<Cancellation>,
     triggered: Arc<AtomicUsize>,
 ) {
-    match trigger {
+    match schedule.trigger {
         ScheduleTrigger::Every(interval) => loop {
             if !sleep_or_cancel(&runtime, interval, &cancel).await {
                 return;
@@ -176,7 +220,13 @@ async fn run_schedule(
                 if !event_matches(&event, &filters) {
                     continue;
                 }
-                let input = Value::Array(vec![event_envelope(&event)]);
+                // `data` and `raw` give the event's payload, `envelope` the event.
+                let read = if schedule.read == "envelope" {
+                    event_envelope(&event)
+                } else {
+                    event.data.clone().unwrap_or(Value::Null)
+                };
+                let input = Value::Array(vec![read]);
                 fire(&runtime, &workflow, input, &triggered).await;
             }
         }

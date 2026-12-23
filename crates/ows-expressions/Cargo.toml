@@ -13,5 +13,12 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 ows-core = { path = "../ows-core" }
 
+[features]
+# `${ }` expressions written in JavaScript, run by QuickJS. Native only.
+js = ["dep:rquickjs"]
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rquickjs = { version = "0.14", optional = true }
+
 [dev-dependencies]
 proptest = { workspace = true }

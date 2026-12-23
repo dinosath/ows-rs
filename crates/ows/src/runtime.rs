@@ -26,6 +26,9 @@ use ows_dsl::Workflow;
 /// Shared services backing all executions of a [`Runtime`].
 pub struct RuntimeInner {
     pub expression: Arc<dyn ows_core::ExpressionEngine>,
+    /// Evaluates the expressions of `evaluate.language: js` workflows, if this
+    /// build can (the `js` feature, natively).
+    pub(crate) javascript: Option<Arc<dyn ows_core::ExpressionEngine>>,
     /// Compiled expression cache shared by executions of the runtime.
     pub expression_cache: std::sync::Mutex<HashMap<String, CompiledExpression>>,
     pub clock: Arc<dyn Clock>,
@@ -38,10 +41,22 @@ pub struct RuntimeInner {
     pub functions: Arc<std::sync::RwLock<HashMap<String, Arc<dyn FunctionInvoker>>>>,
     pub process: Arc<dyn ProcessRunner>,
     pub consumer: Arc<dyn EventConsumer>,
+    /// Whether the embedder connected its own publisher, as `asyncapi` needs
+    /// for protocols other than HTTP.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    pub(crate) external_publisher: bool,
+    /// The same for the consumer.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    pub(crate) external_consumer: bool,
     pub store: Arc<dyn ExecutionStore>,
     pub scheduler: Arc<dyn Scheduler>,
     /// Resolves declared workflow secrets for `$secrets`.
     pub secrets: Arc<dyn SecretResolver>,
+    /// Told about tasks as they run, if configured.
+    pub(crate) observer: Option<Arc<dyn crate::observer::TaskObserver>>,
+    task_ids: std::sync::atomic::AtomicU64,
+    /// Where `name:version@default` calls are looked up.
+    pub(crate) default_catalog: Option<String>,
     /// Resolves `use.catalogs` endpoints, if configured.
     pub catalog: Option<Arc<dyn crate::catalog::CatalogResolver>>,
     pub workflows: Arc<std::sync::Mutex<HashMap<String, Arc<CompiledWorkflow>>>>,
@@ -88,13 +103,27 @@ impl RuntimeInner {
         &self,
         source: &str,
     ) -> Result<CompiledExpression, ows_core::ExpressionError> {
+        // The two languages compile the same text differently.
+        let key = if crate::language::javascript() {
+            format!("\0js{source}")
+        } else {
+            source.to_string()
+        };
         let mut cache = self.expression_cache.lock().unwrap();
-        if let Some(compiled) = cache.get(source) {
+        if let Some(compiled) = cache.get(&key) {
             return Ok(compiled.clone());
         }
-        let compiled = self.expression.compile(source)?;
-        cache.insert(source.to_string(), compiled.clone());
+        let compiled = self.engine().compile(source)?;
+        cache.insert(key, compiled.clone());
         Ok(compiled)
+    }
+
+    /// The expression engine of the workflow that is running.
+    pub(crate) fn engine(&self) -> &Arc<dyn ows_core::ExpressionEngine> {
+        match &self.javascript {
+            Some(javascript) if crate::language::javascript() => javascript,
+            _ => &self.expression,
+        }
     }
 
     /// Validates a value against a JSON schema document.
@@ -119,7 +148,17 @@ impl RuntimeInner {
 
     /// Looks up a workflow by identity key.
     pub fn workflow(&self, key: &str) -> Option<Arc<CompiledWorkflow>> {
-        self.workflows.lock().unwrap().get(key).cloned()
+        let workflows = self.workflows.lock().unwrap();
+        if let Some(workflow) = workflows.get(key) {
+            return Some(workflow.clone());
+        }
+        // `latest` is the highest version of that workflow.
+        let wanted = key.strip_suffix("/latest")?;
+        workflows
+            .values()
+            .filter(|workflow| format!("{}/{}", workflow.id.namespace, workflow.id.name) == wanted)
+            .max_by_key(|workflow| version_order(&workflow.id.version))
+            .cloned()
     }
 
     /// Registers a compiled workflow.
@@ -128,6 +167,11 @@ impl RuntimeInner {
         let key = arc.id.key();
         self.workflows.lock().unwrap().insert(key, arc.clone());
         arc
+    }
+
+    pub(crate) fn next_task_id(&self) -> u64 {
+        self.task_ids
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Records a task name in the execution order log.
@@ -264,15 +308,18 @@ impl Runtime {
                 .and_then(|issue| issue.instance.clone());
             return Err(error);
         }
-        if let Some(evaluate) = &def.evaluate {
-            if !evaluate.language.is_empty() && evaluate.language != "jq" {
-                return Err(crate::error::semantic_error(format!(
-                    "runtime expression language `{}` is not supported by this runtime",
-                    evaluate.language
-                )));
-            }
+        let language = def
+            .evaluate
+            .as_ref()
+            .map_or("", |evaluate| evaluate.language.as_str());
+        let javascript =
+            crate::language::is_javascript_name(language) && self.inner.javascript.is_some();
+        if !(language.is_empty() || language == "jq" || javascript) {
+            return Err(crate::error::semantic_error(format!(
+                "runtime expression language `{language}` is not supported by this runtime"
+            )));
         }
-        validate_expressions(self, def)?;
+        crate::language::within(javascript, || validate_expressions(self, def))?;
         compile::compile(def)
     }
 
@@ -283,6 +330,27 @@ impl Runtime {
     ) -> Result<Arc<CompiledWorkflow>, WorkflowError> {
         let compiled = self.compile(def)?;
         Ok(self.inner.register(compiled))
+    }
+
+    /// The `Authorization` header an authentication policy gives a request, for
+    /// callers that send the request themselves. Digest answers a server's
+    /// `WWW-Authenticate` challenge, so it gives `None` until there is one.
+    #[cfg(feature = "http")]
+    pub async fn authorization_header(
+        &self,
+        policy: &serde_json::Value,
+        method: &str,
+        url: &str,
+        challenge: Option<&str>,
+    ) -> Result<Option<String>, WorkflowError> {
+        crate::platform::local(crate::auth::header_of(
+            &self.inner,
+            policy,
+            method,
+            url,
+            challenge,
+        ))
+        .await
     }
 
     /// Resolves the workflow's `use.catalogs` imports and merges the imported
@@ -320,6 +388,10 @@ impl Runtime {
             })
             .unwrap_or_default();
         let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // A catalog that functions are called from is a directory of them, not
+        // a document of components to import.
+        let definition = serde_json::to_value(def).unwrap_or_default();
+        queue.retain(|(name, _)| !calls_from_catalog(&definition, name));
 
         while let Some((_name, endpoint)) = queue.pop() {
             let uri = catalog_endpoint_uri(&endpoint);
@@ -389,7 +461,7 @@ impl Runtime {
         let cancel_exec = cancel.clone();
         let id_exec = execution_id.clone();
 
-        tokio::spawn(async move {
+        crate::platform::spawn(async move {
             let result =
                 run_with_cancel(inner_exec, workflow_exec, input, cancel_exec, id_exec).await;
             let _ = tx.send(result);
@@ -579,6 +651,37 @@ fn unknown_execution(execution_id: &str) -> WorkflowError {
     runtime_detail(format!("unknown execution `{execution_id}`"))
 }
 
+/// Whether any call is `name:version@catalog`.
+fn calls_from_catalog(value: &serde_json::Value, catalog: &str) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
+            (key == "call"
+                && value
+                    .as_str()
+                    .and_then(|call| call.rsplit_once('@'))
+                    .is_some_and(|(_, name)| name == catalog))
+                || calls_from_catalog(value, catalog)
+        }),
+        serde_json::Value::Array(items) => {
+            items.iter().any(|item| calls_from_catalog(item, catalog))
+        }
+        _ => false,
+    }
+}
+
+/// Orders versions by their numbers, a pre-release before its release.
+fn version_order(version: &str) -> (Vec<u64>, bool, String) {
+    let (release, pre) = version.split_once('-').unwrap_or((version, ""));
+    (
+        release
+            .split('.')
+            .map(|part| part.parse().unwrap_or(0))
+            .collect(),
+        pre.is_empty(),
+        pre.to_string(),
+    )
+}
+
 /// Extracts the URI from a catalog endpoint definition.
 fn catalog_endpoint_uri(endpoint: &crate::dsl_models::OneOfEndpointDefinitionOrUri) -> String {
     match endpoint {
@@ -648,7 +751,7 @@ async fn run_with_cancel(
     };
 
     match workflow_timeout {
-        Some(dur) => match tokio::time::timeout(dur, execution).await {
+        Some(dur) => match crate::platform::timeout(dur, execution).await {
             Ok(res) => res,
             Err(_) => Err(WorkflowError::timeout(None)),
         },
@@ -673,14 +776,18 @@ pub struct RuntimeBuilder {
     scheduler: Option<Arc<dyn Scheduler>>,
     secrets: Arc<dyn SecretResolver>,
     catalog: Option<Arc<dyn crate::catalog::CatalogResolver>>,
+    observer: Option<Arc<dyn crate::observer::TaskObserver>>,
+    local_events: Option<(Arc<dyn EventPublisher>, Arc<dyn EventConsumer>)>,
     #[cfg_attr(not(feature = "validation"), allow(dead_code))]
     enable_schema_validation: bool,
+    default_catalog: Option<String>,
 }
 
 impl RuntimeBuilder {
     /// Creates a new builder with safe defaults (deny-by-default network).
     pub fn new() -> Self {
         Self {
+            default_catalog: None,
             expression: None,
             clock: None,
             uuid: None,
@@ -696,6 +803,8 @@ impl RuntimeBuilder {
             scheduler: None,
             secrets: Arc::new(ows_core::EmptySecretResolver),
             catalog: None,
+            observer: None,
+            local_events: None,
             enable_schema_validation: true,
         }
     }
@@ -793,12 +902,40 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Sets how `emit` and `listen` pass events around inside this process.
+    /// Unlike [`RuntimeBuilder::with_event_publisher`] and
+    /// [`RuntimeBuilder::with_event_consumer`], it is not taken for a broker
+    /// that AsyncAPI calls could reach.
+    pub fn with_local_events(
+        mut self,
+        publisher: Arc<dyn EventPublisher>,
+        consumer: Arc<dyn EventConsumer>,
+    ) -> Self {
+        self.local_events = Some((publisher, consumer));
+        self
+    }
+
+    /// Sets who is told about tasks as they run.
+    pub fn with_task_observer(mut self, observer: Arc<dyn crate::observer::TaskObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
     /// Sets the catalog resolver used to resolve `use.catalogs` imports.
     pub fn with_catalog_resolver(
         mut self,
         resolver: Arc<dyn crate::catalog::CatalogResolver>,
     ) -> Self {
         self.catalog = Some(resolver);
+        self
+    }
+
+    /// The catalog that `name:version@default` calls come from: the address
+    /// of its root, which holds `functions/{name}/{version}/function.yaml`.
+    /// A `file://` root is read without `allow_file_access`, and an `http` one
+    /// is fetched under the network policy.
+    pub fn with_default_catalog(mut self, root: impl Into<String>) -> Self {
+        self.default_catalog = Some(root.into());
         self
     }
 
@@ -811,7 +948,15 @@ impl RuntimeBuilder {
             None
         };
 
+        #[cfg(all(feature = "js", not(target_family = "wasm")))]
+        let javascript: Option<Arc<dyn ows_core::ExpressionEngine>> =
+            Some(Arc::new(ows_expressions::JsEngine::new()));
+        #[cfg(not(all(feature = "js", not(target_family = "wasm"))))]
+        let javascript: Option<Arc<dyn ows_core::ExpressionEngine>> = None;
+
         let inner = Arc::new(RuntimeInner {
+            default_catalog: self.default_catalog,
+            javascript,
             expression: self
                 .expression
                 .unwrap_or_else(|| Arc::new(ows_expressions::JqEngine::new())),
@@ -825,14 +970,18 @@ impl RuntimeBuilder {
                 .unwrap_or_else(|| Arc::new(ows_core::DefaultRandomGenerator::default())),
             runtime_info: self.runtime_info,
             policy: self.policy,
+            external_publisher: self.publisher.is_some(),
+            external_consumer: self.consumer.is_some(),
             publisher: self
                 .publisher
+                .or_else(|| self.local_events.as_ref().map(|events| events.0.clone()))
                 .unwrap_or_else(|| Arc::new(ows_core::NullEventPublisher)),
             service: self.service.unwrap_or_else(|| Arc::new(NoopServiceInvoker)),
             functions: Arc::new(std::sync::RwLock::new(self.functions)),
             process: self.process.unwrap_or_else(|| Arc::new(NoopProcessRunner)),
             consumer: self
                 .consumer
+                .or_else(|| self.local_events.as_ref().map(|events| events.1.clone()))
                 .unwrap_or_else(|| Arc::new(ows_core::NoopEventConsumer)),
             store: self
                 .store
@@ -841,6 +990,8 @@ impl RuntimeBuilder {
                 .scheduler
                 .unwrap_or_else(|| Arc::new(ows_scheduler::NoopScheduler)),
             secrets: self.secrets,
+            observer: self.observer,
+            task_ids: Default::default(),
             catalog: self.catalog,
             workflows: Arc::new(std::sync::Mutex::new(HashMap::new())),
             task_order: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1031,7 +1182,7 @@ do:
     async fn cancellation_notifies() {
         let c = Arc::new(Cancellation::new());
         let c2 = c.clone();
-        let handle = tokio::spawn(async move {
+        let handle = crate::platform::spawn(async move {
             tokio::select! {
                 _ = c2.notified() => true,
                 _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => false,

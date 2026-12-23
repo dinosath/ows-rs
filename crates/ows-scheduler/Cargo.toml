@@ -12,7 +12,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
-tokio = { workspace = true }
+# The browser has no threads, files or processes; see the native table below.
+tokio = { version = "1", features = ["sync", "macros", "rt"] }
 cron = { workspace = true }
 chrono = { workspace = true }
 ows-core = { path = "../ows-core" }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { workspace = true }

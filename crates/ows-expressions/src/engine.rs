@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::ast::Expr;
 use crate::error::ExpressionError;
-use crate::eval::{eval, Env};
+use crate::eval::{collapse, eval, Env};
 use crate::parser::parse;
 
 /// A compiled piece of an interpolation template.
@@ -152,15 +152,11 @@ fn evaluate_value(
         .ok_or_else(|| ExpressionError::eval("compiled expression has invalid data"))?;
     let env = Env::new(vars.clone());
     match prepared {
-        Prepared::Expr(expr) => {
-            let stream = eval(expr, input, &env)?;
-            Ok(stream.into_iter().last().unwrap_or(Value::Null))
-        }
+        Prepared::Expr(expr) => Ok(collapse(eval(expr, input, &env)?)),
         Prepared::Plain(s) => {
             // In evaluate context a plain string is treated as a bare expression.
             let expr = parse(s)?;
-            let stream = eval(&expr, input, &env)?;
-            Ok(stream.into_iter().last().unwrap_or(Value::Null))
+            Ok(collapse(eval(&expr, input, &env)?))
         }
         Prepared::Interp(pieces) => interpolate(pieces, input, &env),
     }
@@ -177,10 +173,7 @@ fn evaluate_interp(
         .ok_or_else(|| ExpressionError::eval("compiled expression has invalid data"))?;
     let env = Env::new(vars.clone());
     match prepared {
-        Prepared::Expr(expr) => {
-            let stream = eval(expr, input, &env)?;
-            Ok(stream.into_iter().last().unwrap_or(Value::Null))
-        }
+        Prepared::Expr(expr) => Ok(collapse(eval(expr, input, &env)?)),
         Prepared::Plain(s) => Ok(Value::String(s.clone())),
         Prepared::Interp(pieces) => interpolate(pieces, input, &env),
     }
@@ -192,8 +185,7 @@ fn interpolate(pieces: &[Piece], input: &Value, env: &Env) -> Result<Value, Expr
         match piece {
             Piece::Lit(s) => out.push_str(s),
             Piece::Expr(e) => {
-                let stream = eval(e, input, env)?;
-                let v = stream.into_iter().last().unwrap_or(Value::Null);
+                let v = collapse(eval(e, input, env)?);
                 out.push_str(&crate::eval::to_string(&v));
             }
         }

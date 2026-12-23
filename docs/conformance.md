@@ -47,8 +47,9 @@ let report = ows_cli::conformance::run_ctk_with(
 ## What passes
 
 The deterministic CTK scenarios cover `set`, `do`, `for`, `fork`, `switch`,
-`try`, `raise`, `emit`, flow directives, and data flow. These pass 12/12 with no
-failures.
+`try`, `raise`, `emit`, flow directives, runtime expressions, and data flow. Of
+the 27 scenarios in the vendored kit, the 17 that run pass and the other 10 need
+the network.
 
 Network-dependent scenarios (`call` to petstore/httpbin, and HTTP-based
 `data-flow`/`try` scenarios) are skipped by default to keep CI deterministic.
@@ -58,9 +59,8 @@ time).
 
 ## In-repo self-hosted scenarios
 
-The official CTK lives in the specification repository and is not vendored, so
-the `deterministic_ctk_scenarios_pass` test is skipped when no checkout is
-present. To keep conformance coverage meaningful in offline CI,
+The official CTK is vendored in `crates/ows-cli/tests/ctk/features`, and both the
+`deterministic_ctk_scenarios_pass` test and the CI `conformance` job run it.
 `crates/ows-cli/tests/features/` contains a small deterministic Gherkin
 suite (`set`, `for`, `fork`, `switch`). The
 `self_hosted_deterministic_scenarios_pass` test runs it through the same

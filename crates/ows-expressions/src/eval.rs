@@ -827,8 +827,17 @@ fn json_num(n: f64) -> Value {
     }
 }
 
-/// Convenience helper for tests and engine integration.
+/// Evaluates an expression to the one value the specification gives it. See [`collapse`].
 pub fn eval_single(expr: &Expr, input: &Value, env: &Env) -> Result<Value, ExpressionError> {
-    let stream = eval(expr, input, env)?;
-    Ok(stream.into_iter().last().unwrap_or(Value::Null))
+    Ok(collapse(eval(expr, input, env)?))
+}
+
+/// Maps a filter's output stream to a runtime-expression value, as the specification requires:
+/// a single value as it is, several as an array in the order they were emitted, and `null` for
+/// none. The stream is complete by now, so an error after a value has already failed it.
+pub(crate) fn collapse(mut stream: Vec<Value>) -> Value {
+    match stream.len() {
+        0 | 1 => stream.pop().unwrap_or(Value::Null),
+        _ => Value::Array(stream),
+    }
 }

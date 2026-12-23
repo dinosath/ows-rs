@@ -101,11 +101,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
-      # Pin the OWS specification (and thus the CTK) to a specific revision.
-      - name: Fetch pinned OWS CTK
-        run: |
-          git clone https://github.com/open-workflow-specification/specification.git /tmp/ows-spec
-          cd /tmp/ows-spec
-          git checkout $(cat /tmp/ows-spec-rev 2>/dev/null || echo "main")
+      # The kit is vendored at a fixed revision; see crates/ows-cli/tests/ctk/README.md.
       - name: Run conformance (deterministic scenarios)
-        run: cargo run -p ows-cli -- conformance --ctk /tmp/ows-spec/ctk/features
+        run: cargo run -p ows-cli -- conformance --ctk crates/ows-cli/tests/ctk/features

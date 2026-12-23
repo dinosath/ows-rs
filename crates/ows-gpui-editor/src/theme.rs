@@ -1,9 +1,12 @@
-//! The editor's palette. It is dark, like the Dioxus editor it mirrors, and it is fixed: the
-//! editor does not follow the application's light or dark theme.
+//! The editor's palette. By default it is dark and fixed, like the Dioxus editor it mirrors.
+//! A host with a theme of its own calls [`follow_app_theme`], and each of the editor's colours
+//! is then taken from the application's current theme. The constants below name the colours;
+//! their values are the fixed palette.
 
-use gpui_kit::component::theme::{Theme, ThemeConfig, ThemeMode};
-use gpui_kit::{App, Hsla, rgb, rgba};
+use gpui_kit::component::theme::{Theme, ThemeColor, ThemeConfig, ThemeMode};
+use gpui_kit::{App, Global, Hsla, rgb, rgba};
 use serde_json::json;
+use std::cell::Cell;
 use std::rc::Rc;
 
 pub(crate) const BACKGROUND: u32 = 0x101114;
@@ -32,13 +35,85 @@ pub(crate) const DANGER_BORDER: u32 = 0x704b4b;
 pub(crate) const SUCCESS: u32 = 0x9fd46c;
 pub(crate) const RUNNING: u32 = 0x7fb8ff;
 
+/// Set on the application when the editor takes its colours from the application's theme.
+struct FollowAppTheme;
+
+impl Global for FollowAppTheme {}
+
+thread_local! {
+    /// The application's colours while the editor is being drawn, if it follows them.
+    static APP_COLORS: Cell<Option<ThemeColor>> = const { Cell::new(None) };
+}
+
+/// Makes the editor use the application's current theme, light or dark, in place of its own
+/// palette. A later change of theme is picked up at the next draw. Call it once, and do not
+/// also call [`apply_theme`].
+pub fn follow_app_theme(cx: &mut App) {
+    cx.set_global(FollowAppTheme);
+}
+
+/// Reads the application's colours for the draw that is starting.
+pub(crate) fn sync(cx: &App) {
+    let colors = cx
+        .has_global::<FollowAppTheme>()
+        .then(|| Theme::global(cx).colors);
+    APP_COLORS.set(colors);
+}
+
 pub(crate) fn color(hex: u32) -> Hsla {
-    rgb(hex).into()
+    APP_COLORS
+        .get()
+        .and_then(|colors| themed(&colors, hex))
+        .unwrap_or_else(|| rgb(hex).into())
 }
 
 /// A colour with alpha, written as 0xRRGGBBAA.
 pub(crate) fn tint(hex_alpha: u32) -> Hsla {
-    rgba(hex_alpha).into()
+    APP_COLORS
+        .get()
+        .and_then(|colors| themed_tint(&colors, hex_alpha))
+        .unwrap_or_else(|| rgba(hex_alpha).into())
+}
+
+/// The application's colour for one of the editor's. `None` keeps the editor's own, as for the
+/// node badges and the white initials on them.
+fn themed(colors: &ThemeColor, hex: u32) -> Option<Hsla> {
+    Some(match hex {
+        BACKGROUND | CANVAS => colors.background,
+        TOOLBAR | RAISED => colors.muted,
+        PANEL => colors.popover,
+        0x202329 => colors.secondary,
+        0x22252a | 0x24282e | 0x242b2c | 0x25282e => colors.accent,
+        LINE | BORDER | CANVAS_DOT | 0x363b43 | 0x393e46 | 0x3b4048 | 0x3c424b | 0x424851 => {
+            colors.border
+        }
+        // Outlines and lines needed to use a control stay strong enough to see.
+        BORDER_HOVER | NODE_BORDER | EDGE | PORT | FIELD_BORDER => colors.muted_foreground,
+        TEXT | TEXT_SOFT => colors.foreground,
+        MUTED | 0x9298a2 | 0xb9bec7 => colors.muted_foreground,
+        ACCENT | TRIGGER_BORDER => colors.primary,
+        ACCENT_INK => colors.primary_foreground,
+        TRIGGER_BG => colors.background.blend(colors.primary.opacity(0.1)),
+        DANGER | 0xffc1b8 => colors.danger,
+        DANGER_BORDER => colors.danger.opacity(0.5),
+        SUCCESS => colors.success,
+        RUNNING => colors.info,
+        _ => return None,
+    })
+}
+
+fn themed_tint(colors: &ThemeColor, hex_alpha: u32) -> Option<Hsla> {
+    let alpha = (hex_alpha & 0xff) as f32 / 255.0;
+    Some(match hex_alpha >> 8 {
+        0x15171a => colors.muted,
+        0x1b1e23 => colors.popover.opacity(alpha),
+        0x2a2e35 => colors.accent,
+        // The error card sits over the canvas, so it is opaque enough to read.
+        0x332222 => colors.background.blend(colors.danger.opacity(0.12)),
+        0xc8f169 => colors.primary.opacity(alpha),
+        // Fully clear borders and the dimming behind the node library stay as they are.
+        _ => return None,
+    })
 }
 
 /// Dresses the component library (inputs, buttons, checkboxes, scrollbars) in the editor's
@@ -112,6 +187,18 @@ mod tests {
     }
 
     /// WCAG 2.1 AA: 4.5:1 for text, 3:1 for the outlines and lines needed to use a control.
+    #[test]
+    fn the_editor_takes_its_colours_from_the_application() {
+        let light = *ThemeColor::light();
+        assert_eq!(themed(&light, BACKGROUND), Some(light.background));
+        assert_eq!(themed(&light, TEXT), Some(light.foreground));
+        assert_eq!(themed(&light, ACCENT), Some(light.primary));
+        assert_eq!(themed_tint(&light, 0x2a2e35ff), Some(light.accent));
+        // The initials on the node badges are white in every theme.
+        assert_eq!(themed(&light, 0xffffff), None);
+        assert_eq!(themed_tint(&light, 0x00000000), None);
+    }
+
     #[test]
     fn colours_meet_wcag_aa() {
         let surfaces = [BACKGROUND, TOOLBAR, PANEL, RAISED, CANVAS];

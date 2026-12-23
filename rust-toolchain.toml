@@ -1,4 +1,5 @@
 [toolchain]
-channel = "1.97.1"
+# GPUI needs a newer Rust than the rest of the workspace; CI builds the other crates with 1.97.1.
+channel = "stable"
 components = ["rustfmt", "clippy"]
 profile = "minimal"

@@ -167,13 +167,35 @@ cargo run -p ows-cli -- run workflow.yaml \
 ## Playground
 
 Open the [OWS workflow playground on GitHub Pages](https://dinosath.github.io/ows-rs/).
-To run it locally, install the Dioxus CLI once, then run this from the
-repository root (no `cd playground` needed):
+The playground is a GPUI app that runs in two ways from the repository root:
 
 ```sh
-cargo install dioxus-cli --version 0.7.10 --locked
-dx serve --package ows-playground --platform web
+# Desktop app (needs a display)
+cargo run -p ows-playground
+
+# Web app, served at http://127.0.0.1:8080/ (needs Trunk and the wasm target)
+cargo install trunk --locked
+rustup target add wasm32-unknown-unknown
+cd playground && trunk serve --open false
 ```
+
+### n8n core nodes
+
+The playground's node library offers n8n's core nodes in OWS form: an OWS task where one
+fits (`set`, `switch`, `for`, `wait`, `raise`, `run`, `call: http`, `mcp`, `a2a`), and otherwise
+`call: core.<name>`. The `core.*` functions come from `crates/ows-nodes` and run only in the
+playground, not in `ows-cli`.
+
+- **Code** runs JavaScript with no access to files or the page: QuickJS on the desktop, an
+  isolated worker in the browser.
+- **FTP, Git, LDAP, Send Email and SSH** need the desktop app.
+- **Execute Command and SSH** are off until you start the desktop app with
+  `OWS_PLAYGROUND_ALLOW_COMMANDS=1`. Only do that for workflows you trust.
+- **Files** are kept in memory on the web, and on the desktop in
+  `~/.local/share/ows-playground/files` (change it with `OWS_PLAYGROUND_FILES`).
+- Passwords and keys typed into a node's settings are saved as plain text in the workflow.
+- **AI Transform** runs the script in `code` and **Guardrails** applies rule-based checks;
+  neither calls a language model.
 
 ## Testing
 

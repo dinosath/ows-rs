@@ -21,6 +21,8 @@ members = [
     "crates/ows-cli",
     "crates/ows-workflow-editor",
     "crates/ows-axum",
+    "crates/ows-gpui-editor",
+    "crates/ows-nodes",
     "playground",
     "examples",
 ]

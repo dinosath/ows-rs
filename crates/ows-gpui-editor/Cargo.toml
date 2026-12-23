@@ -1,0 +1,20 @@
+[package]
+name = "ows-gpui-editor"
+description = "Workflow node editor for Open Workflow Specification definitions, built with GPUI"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Optional: not in the workspace's default members. Depend on it explicitly
+# (for example the `ows-playground` crate) to build the editor.
+
+[dependencies]
+gpui-kit = { version = "1", default-features = false, features = ["gpui-pre", "component", "assets"] }
+serde_json = "1.0"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+ows-dsl = { path = "../ows-dsl" }

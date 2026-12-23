@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>OWS Workflow Playground</title>
+    <link data-trunk rel="rust" href="Cargo.toml" data-target-name="ows_playground" data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --enable-mutable-globals" />
+    <link data-trunk rel="copy-dir" href="assets" />
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #101114; }
+      /* Read by screen readers, not shown. */
+      #announcer { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    </style>
+  </head>
+  <body>
+    <!-- The playground is drawn on a canvas, which screen readers cannot look into. It writes
+         what has the keyboard, and what happened, here. -->
+    <div id="announcer" role="status" aria-live="polite"></div>
+    <script>
+      new MutationObserver((_, observer) => {
+        const canvas = document.querySelector("canvas");
+        if (!canvas) return;
+        canvas.setAttribute("role", "application");
+        canvas.setAttribute("aria-label", "OWS workflow playground. Tab moves between controls; arrow keys move between nodes.");
+        observer.disconnect();
+      }).observe(document.body, { childList: true, subtree: true });
+    </script>
+  </body>
+</html>

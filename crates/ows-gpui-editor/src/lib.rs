@@ -27,7 +27,7 @@ pub use assets::EditorAssets;
 pub use http::HttpExchange;
 pub(crate) use keyboard::pressable;
 pub use keyboard::tab_through;
-pub use theme::apply_theme;
+pub use theme::{apply_theme, follow_app_theme};
 
 use document::*;
 use gpui_kit::component::{
@@ -1000,6 +1000,7 @@ pub(crate) fn task_definition_value(task: &Value) -> Value {
 
 impl Render for WorkflowEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::sync(cx);
         let layout = self.layout();
         if std::mem::take(&mut self.fit_pending) {
             // The canvas has not been drawn at its new size yet, so work it out from the

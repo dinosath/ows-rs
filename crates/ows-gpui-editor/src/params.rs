@@ -18,6 +18,8 @@ pub(crate) enum Control {
     Choice(&'static [(&'static str, &'static str)]),
     /// A list of texts, one on each line.
     Lines,
+    /// A list of values with an input for each; the text names one entry.
+    Values(&'static str),
     /// A name, or one on each line when the flag is set, that can also be picked from what the
     /// operation named lists in the database.
     Lookup(&'static str, bool),
@@ -72,7 +74,9 @@ impl Param {
     }
 }
 
-use Control::{Area, Choice, Code, Extra, Json, Lines, Lookup, Number, Rows, Secret, Text, Toggle};
+use Control::{
+    Area, Choice, Code, Extra, Json, Lines, Lookup, Number, Rows, Secret, Text, Toggle, Values,
+};
 
 const UNITS: &[(&str, &str)] = &[
     ("years", "Years"),
@@ -876,10 +880,14 @@ const SCHEMA_ACTIONS: &[&str] = &[
 ];
 const WRITES: &[&str] = &["insert", "update", "upsert"];
 const SQL_QUERY: Param = p("query", "Query", Code).when("operation", &["executeQuery"]);
-const QUERY_VALUES: Param = p("options/queryReplacement", "Query parameters", Text)
-    .hint("For $1, $2 and so on, separated by commas, such as ={{ $json.email }}")
-    .optional()
-    .when("operation", &["executeQuery"]);
+const QUERY_VALUES: Param = p(
+    "options/queryReplacement",
+    "Query parameters",
+    Values("parameter"),
+)
+.hint("The first is $1, the second $2 and so on. Each may be an expression: ={{ $json.email }}")
+.optional()
+.when("operation", &["executeQuery"]);
 const DELETE_COMMAND: Param = p(
     "deleteCommand",
     "Delete",

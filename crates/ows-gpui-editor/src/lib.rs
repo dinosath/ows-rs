@@ -208,6 +208,8 @@ pub(crate) enum FieldKind {
     Secret,
     /// A list of texts, one on each line.
     Lines,
+    /// The entry at this index of a list of values, the last step of the field's pointer.
+    Item(usize),
     /// JSON, saved once it parses.
     Json,
     /// `name: value` lines, all texts.

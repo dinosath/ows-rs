@@ -325,6 +325,9 @@ impl WorkflowEditor {
                 }
                 row.into_any_element()
             }
+            Control::Values(noun) => {
+                self.value_list(target, &pointer, param.label, noun, keep, held, window, cx)
+            }
             Control::Rows(noun, columns) => {
                 return self.param_rows(target, &pointer, param, noun, columns, held, window, cx);
             }
@@ -334,6 +337,86 @@ impl WorkflowEditor {
                 field.child(div().text_xs().text_color(color(MUTED)).child(param.hint))
             })
             .into_any_element()
+    }
+
+    /// An input for each value of a list, with buttons to add and remove them.
+    #[allow(clippy::too_many_arguments)]
+    fn value_list(
+        &mut self,
+        target: &FormTarget,
+        pointer: &str,
+        label: &'static str,
+        noun: &'static str,
+        keep: usize,
+        held: Option<&Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let values = crate::forms::entries(held);
+        let mut list = div().w_full().flex().flex_col().gap_2();
+        for (index, value) in values.iter().enumerate() {
+            let number = index + 1;
+            let input = self.form_input(
+                target,
+                &format!("{pointer}/{index}"),
+                shown(Some(value)),
+                FieldKind::Item(index),
+                window,
+                cx,
+            );
+            let mut without = values.clone();
+            without.remove(index);
+            let (target, pointer) = (target.clone(), pointer.to_owned());
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&input).aria_label(format!("{label} {number}"))),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "remove-value-{pointer}-{index}"
+                        )))
+                        .ghost()
+                        .small()
+                        .label("Remove")
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                // The entries below move up, so their inputs must be rebuilt.
+                                this.forget_form_inputs();
+                                // An empty list takes the setting out.
+                                let next = if without.is_empty() {
+                                    Value::Null
+                                } else {
+                                    Value::Array(without.clone())
+                                };
+                                let kind = FieldKind::Optional { keep, json: false };
+                                this.apply_field(&target, &pointer, kind, next, window, cx);
+                            },
+                        )),
+                    ),
+            );
+        }
+        let mut longer = values;
+        longer.push(json!(""));
+        let (target, pointer) = (target.clone(), pointer.to_owned());
+        list.child(
+            div().flex().child(
+                Button::new(SharedString::from(format!("add-value-{pointer}")))
+                    .outline()
+                    .small()
+                    .label(format!("Add {noun}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let next = Value::Array(longer.clone());
+                        this.apply_form_value(&target, &pointer, next, window, cx);
+                    })),
+            ),
+        )
+        .into_any_element()
     }
 
     /// A list of small forms, with a button to add and remove entries.

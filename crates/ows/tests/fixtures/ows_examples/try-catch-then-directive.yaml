@@ -1,5 +1,5 @@
 document:
-  dsl: '1.0.3'
+  dsl: '1.1.0'
   namespace: test
   name: try-catch-then-directive
   version: '0.1.0'
@@ -14,7 +14,7 @@ do:
       catch:
         errors:
           with:
-            type: https://serverlessworkflow.io/dsl/errors/types/communication
+            type: https://open-workflow-specification.org/spec/1.0.0/errors/communication
             status: 503
         then: recordFailure
   - continueProcessing:

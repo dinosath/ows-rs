@@ -40,8 +40,9 @@ impl Default for EvalConfig {
 pub struct DataDef {
     /// The schema to validate against, if any.
     pub schema: Option<SchemaDef>,
-    /// The transformation expression source, if any.
-    pub transform: Option<String>,
+    /// The transformation, if any: an expression, or an object or list holding
+    /// expressions.
+    pub transform: Option<serde_json::Value>,
 }
 
 /// A schema definition.

@@ -64,6 +64,13 @@ impl FunctionInvoker for NativeGrpcInvoker {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| Value::Object(Default::default()));
+        let arguments = crate::engine::interpolate(
+            &self.inner,
+            &arguments,
+            &req.context.input,
+            &req.context.as_variable_map(),
+        )
+        .map_err(|e| crate::error::expression_error(e.to_string()))?;
 
         let uri = format!("http://{host}:{port}");
         enforce_network_policy(&self.inner, &uri)?;

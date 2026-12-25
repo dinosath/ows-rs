@@ -1,0 +1,112 @@
+# A sales report built in SQLite: read the orders from one table, reshape them in
+# several steps, and write one row for each customer into another table.
+#
+#   ows run examples/workflows/sqlite-sales-report.yaml --files-dir data
+#
+# `database` is a file inside the files folder. The workflow creates it with some
+# sample orders, so it can be run as it is, and run again.
+document:
+  dsl: '1.0.3'
+  namespace: examples
+  name: sqlite-sales-report
+  version: '1.0.0'
+do:
+  - createTables:
+      call: core.sqlite
+      with:
+        database: sales.db
+        operation: executeQuery
+        query: |
+          DROP TABLE IF EXISTS orders;
+          DROP TABLE IF EXISTS customer_report;
+          CREATE TABLE orders (id INTEGER PRIMARY KEY, customer TEXT, region TEXT, amount REAL, status TEXT);
+          CREATE TABLE customer_report (position INTEGER PRIMARY KEY, customer TEXT UNIQUE, region TEXT, orders INTEGER, total REAL, average REAL, tier TEXT);
+          INSERT INTO orders (customer, region, amount, status) VALUES
+            (' ada ', 'north', 420.00, 'paid'),
+            ('ADA',   'north', 180.50, 'paid'),
+            ('Grace', 'south', 990.00, 'paid'),
+            ('grace', 'south',  10.00, 'cancelled'),
+            ('Linus', 'east',   75.25, 'paid'),
+            ('Linus', 'east',  -75.25, 'paid'),
+            ('Barbara', 'west', 260.00, 'paid'),
+            ('Barbara', 'west', 310.00, 'paid'),
+            ('Ken',   'west',  120.00, 'open');
+
+  # 1. Read only what counts towards the report.
+  #
+  # A database node runs once for each item it is given, so a task that reads is
+  # given a single empty one.
+  - readPaidOrders:
+      input:
+        from: '{}'
+      call: core.sqlite
+      with:
+        database: sales.db
+        operation: select
+        table: orders
+        where:
+          - { column: status, condition: "=", value: paid }
+        sort:
+          - { column: id, direction: ASC }
+        returnAll: true
+
+  # 2. Leave out refunds and other amounts that are not sales.
+  - dropRefunds:
+      call: core.filter
+      with:
+        condition: ${ .amount > 0 }
+
+  # 3. Write every customer's name one way, so their orders add up together.
+  - tidyNames:
+      set: >-
+        ${ map(. + {customer: (.customer | ltrimstr(" ") | rtrimstr(" ") | ascii_downcase)}) }
+
+  # 4. One item for each customer.
+  - totalPerCustomer:
+      call: core.summarize
+      with:
+        splitBy: customer
+        fields:
+          - { field: amount, operation: sum }
+          - { field: amount, operation: count }
+          - { field: region, operation: append }
+
+  # 5. Work out the columns of the report.
+  - describeCustomers:
+      set: >-
+        ${ map({
+          customer: .customer,
+          region: .appended_region[0],
+          orders: .count_amount,
+          total: .sum_amount,
+          average: ((.sum_amount / .count_amount * 100 + 0.5 | floor) / 100),
+          tier: (if .sum_amount >= 900 then "gold" elif .sum_amount >= 500 then "silver" else "bronze" end)
+        }) }
+
+  # 6. Biggest first. The table numbers the rows in the order they are written.
+  - rank:
+      call: core.sort
+      with:
+        key: total
+        order: desc
+
+  # 7. Write the report. Each item's fields are the columns.
+  - writeReport:
+      call: core.sqlite
+      with:
+        database: sales.db
+        operation: insert
+        table: customer_report
+        queryBatching: transaction
+
+  - readReport:
+      input:
+        from: '{}'
+      call: core.sqlite
+      with:
+        database: sales.db
+        operation: select
+        table: customer_report
+        sort:
+          - { column: position, direction: ASC }
+        returnAll: true

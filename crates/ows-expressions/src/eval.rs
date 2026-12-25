@@ -578,14 +578,16 @@ fn call_function(
                 .and_then(|s| s.first().cloned())
                 .and_then(|v| v.as_str().map(|s| s.to_string()))
                 .ok_or_else(|| ExpressionError::eval("startswith/endswith requires a string"))?;
-            let s = input.as_str().ok_or_else(|| {
-                ExpressionError::type_error("startswith/endswith expects a string input")
-            })?;
-            let res = if name == "startswith" {
-                s.starts_with(&needle)
-            } else {
-                s.ends_with(&needle)
-            };
+            // Unlike jq, which fails here, a value that is not a text starts and ends
+            // with nothing. The specification's `mock-service-extension` example
+            // asks this of an endpoint that may be an object.
+            let res = input.as_str().is_some_and(|s| {
+                if name == "startswith" {
+                    s.starts_with(&needle)
+                } else {
+                    s.ends_with(&needle)
+                }
+            });
             Ok(vec![Value::Bool(res)])
         }
         "contains" => {

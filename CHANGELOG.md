@@ -14,6 +14,23 @@
   `ows-core-nodes`.
 - The editor can load schema, table and column names, for a host that answers
   `EditorEvent::ListDatabase`.
+- The editor gives each query parameter of a database node its own input.
+- `examples/workflows/sqlite-sales-report.yaml` shows a multi step SQLite workflow.
+
+### Fixed
+
+- `input.from`, `output.as` and `export.as` written as objects were ignored.
+- Expressions nested in a `set` object, in gRPC `arguments` and in `listen` filters were
+  not evaluated.
+- A task skipped by `if` still followed its `then`.
+- OpenAPI calls ignored a Swagger 2 `host` and `basePath`, and relative server URLs.
+- `ows run` could not make the specification's gRPC call (`grpc-native` is now on).
+
+### Changed
+
+- `startswith` and `endswith` answer `false` for a value that is not a text, where jq
+  fails.
+- JavaScript scripts that call `readLine()` get one that reads standard input.
 - `ows-axum`: Axum 0.8 integration. Workflows declaring
   `document.metadata.http` become custom routes (flat input mapping,
   `httpResponse` envelopes, RFC 9457 problem responses); a generic `/flow`

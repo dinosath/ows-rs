@@ -22,4 +22,4 @@ tracing-subscriber = { workspace = true }
 ows-core = { path = "../ows-core" }
 ows-dsl = { path = "../ows-dsl" }
 ows-core-nodes = { path = "../ows-core-nodes" }
-ows = { path = "../ows", features = ["http", "validation", "js"] }
+ows = { path = "../ows", features = ["http", "validation", "js", "grpc-native"] }

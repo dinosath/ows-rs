@@ -80,6 +80,9 @@ wasm-bindgen-futures = "0.4"
 
 [dev-dependencies]
 futures-executor = "0.3"
+# The test of the SQLite example reads and runs its YAML.
+ows-dsl = { path = "../ows-dsl" }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

@@ -504,7 +504,7 @@ async fn apply_workflow_input(
     match &workflow.input.transform {
         Some(src) => {
             let vars = ctx.variables(&raw_input, &Value::Null, None);
-            let value = eval_expr(inner, src, &raw_input, &vars, None)?;
+            let value = eval_transform(inner, src, &raw_input, &vars, None)?;
             Ok(value)
         }
         None => Ok(raw_input),
@@ -521,7 +521,7 @@ async fn apply_workflow_output(
     let transformed = match &workflow.output.transform {
         Some(src) => {
             let vars = ctx.variables(&Value::Null, &raw_output, None);
-            eval_expr(inner, src, &raw_output, &vars, None)?
+            eval_transform(inner, src, &raw_output, &vars, None)?
         }
         None => raw_output,
     };
@@ -684,9 +684,10 @@ fn exec_task_unobserved<'a>(
             let cond = eval_expr(inner, if_expr, raw_input, &vars, Some(task))?;
             if !is_truthy(&cond) {
                 tracing::debug!(task.name = %task.name, "task.skipped");
+                // A skipped task's `then` is skipped with it.
                 return Ok(TaskExec {
                     output: raw_input.clone(),
-                    directive: None,
+                    directive: Some(FlowDirective::Continue),
                 });
             }
         }
@@ -698,7 +699,7 @@ fn exec_task_unobserved<'a>(
         let mut task_input = match &task.input.transform {
             Some(src) => {
                 let vars = ctx.variables(raw_input, &Value::Null, Some(&task_descriptor));
-                eval_expr(inner, src, raw_input, &vars, Some(task))?
+                eval_transform(inner, src, raw_input, &vars, Some(task))?
             }
             None => raw_input.clone(),
         };
@@ -762,7 +763,7 @@ fn exec_task_unobserved<'a>(
         // 5. Transform task output.
         let vars_out = expr_ctx.as_variable_map_updated(&task_input, &raw_output);
         let mut transformed_output = match &task.output.transform {
-            Some(src) => eval_expr(inner, src, &raw_output, &vars_out, Some(task))?,
+            Some(src) => eval_transform(inner, src, &raw_output, &vars_out, Some(task))?,
             None => raw_output.clone(),
         };
 
@@ -785,7 +786,7 @@ fn exec_task_unobserved<'a>(
         // 7. Update workflow context via export.as.
         let export_vars = expr_ctx.as_variable_map_updated(&task_input, &transformed_output);
         let new_context = match &task.export.transform {
-            Some(src) => eval_expr(inner, src, &transformed_output, &export_vars, Some(task))?,
+            Some(src) => eval_transform(inner, src, &transformed_output, &export_vars, Some(task))?,
             None => ctx.context_value().await,
         };
 
@@ -908,6 +909,47 @@ pub(crate) fn eval_expr(
         .engine()
         .evaluate(&compiled, input, vars)
         .map_err(|e| to_expression_error(e, task))
+}
+
+/// Applies an `input.from`, `output.as` or `export.as`. A text is an expression;
+/// an object or a list is a value whose `${...}` texts are evaluated against
+/// `input`.
+pub(crate) fn eval_transform(
+    inner: &Arc<RuntimeInner>,
+    transform: &Value,
+    input: &Value,
+    vars: &Map<String, Value>,
+    task: Option<&CompiledTask>,
+) -> Result<Value, WorkflowError> {
+    match transform {
+        Value::String(source) => eval_expr(inner, source, input, vars, task),
+        other => interpolate(inner, other, input, vars).map_err(|e| to_expression_error(e, task)),
+    }
+}
+
+/// Evaluates every `${...}` text in a value, however deeply it is nested.
+pub(crate) fn interpolate(
+    inner: &Arc<RuntimeInner>,
+    value: &Value,
+    input: &Value,
+    vars: &Map<String, Value>,
+) -> Result<Value, ows_core::ExpressionError> {
+    Ok(match value {
+        Value::String(source) => inner.engine().evaluate_interpolation(source, input, vars)?,
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| interpolate(inner, item, input, vars))
+                .collect::<Result<_, _>>()?,
+        ),
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| Ok((key.clone(), interpolate(inner, value, input, vars)?)))
+                .collect::<Result<_, ows_core::ExpressionError>>()?,
+        ),
+        other => other.clone(),
+    })
 }
 
 /// Evaluates a value that may contain `${...}` interpolation.

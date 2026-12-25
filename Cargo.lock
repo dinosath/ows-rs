@@ -7279,6 +7279,7 @@ dependencies = [
  "oracle",
  "ows",
  "ows-core",
+ "ows-dsl",
  "ows-expressions",
  "postgres",
  "postgres-protocol",

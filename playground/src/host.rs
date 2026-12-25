@@ -3,8 +3,7 @@
 
 use crate::runner::fetch_text;
 use futures_channel::{mpsc, oneshot};
-use futures_util::future::LocalBoxFuture;
-use ows_nodes::{Host, Question, Session};
+use ows_core_nodes::{Host, HostFuture, Question, Session};
 use serde_json::{Map, Value};
 
 /// A question for the window to show, and where its answer goes.
@@ -26,11 +25,11 @@ impl PlaygroundHost {
 }
 
 impl Host for PlaygroundHost {
-    fn http_get(&self, url: String) -> LocalBoxFuture<'_, Result<String, String>> {
+    fn http_get(&self, url: String) -> HostFuture<'_, Result<String, String>> {
         Box::pin(async move { fetch_text(&url).await })
     }
 
-    fn ask(&self, question: Question) -> LocalBoxFuture<'_, Result<Map<String, Value>, String>> {
+    fn ask(&self, question: Question) -> HostFuture<'_, Result<Map<String, Value>, String>> {
         let (reply, answer) = oneshot::channel();
         let sent = self.asks.unbounded_send(Ask { question, reply });
         Box::pin(async move {
@@ -42,17 +41,26 @@ impl Host for PlaygroundHost {
     }
 }
 
+fn network() -> ows_core::RuntimePolicy {
+    ows_core::RuntimePolicy {
+        allow_network: true,
+        ..Default::default()
+    }
+}
+
 /// The desktop keeps files in a folder of its own and runs programs only when told to; the web
 /// keeps files in memory.
 pub(crate) fn session() -> Session {
     #[cfg(target_family = "wasm")]
     {
-        Session::default()
+        Session::default().with_network(network())
     }
     #[cfg(not(target_family = "wasm"))]
     {
         let allow = std::env::var("OWS_PLAYGROUND_ALLOW_COMMANDS").is_ok_and(|value| value == "1");
-        let session = Session::default().allowing_commands(allow);
+        let session = Session::default()
+            .allowing_commands(allow)
+            .with_network(network());
         match files_folder() {
             Some(folder) => session.with_files_in(folder),
             None => session,

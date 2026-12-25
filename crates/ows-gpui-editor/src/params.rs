@@ -18,6 +18,11 @@ pub(crate) enum Control {
     Choice(&'static [(&'static str, &'static str)]),
     /// A list of texts, one on each line.
     Lines,
+    /// A list of values with an input for each; the text names one entry.
+    Values(&'static str),
+    /// A name, or one on each line when the flag is set, that can also be picked from what the
+    /// operation named lists in the database.
+    Lookup(&'static str, bool),
     /// An object or list written as JSON.
     Json,
     /// An object of texts, one `name: value` on each line.
@@ -69,7 +74,9 @@ impl Param {
     }
 }
 
-use Control::{Area, Choice, Code, Extra, Json, Lines, Number, Rows, Secret, Text, Toggle};
+use Control::{
+    Area, Choice, Code, Extra, Json, Lines, Lookup, Number, Rows, Secret, Text, Toggle, Values,
+};
 
 const UNITS: &[(&str, &str)] = &[
     ("years", "Years"),
@@ -824,6 +831,585 @@ const APP: &[Param] = &[
         .hint("One per line, as name: value. No runner here calls this service."),
 ];
 
+const SQL_HOST: Param = p("host", "Host", Text);
+const SQL_USER: Param = p("user", "User", Text);
+const SSL: Param = p(
+    "ssl",
+    "Encryption",
+    Choice(&[
+        ("disable", "None"),
+        ("require", "TLS"),
+        ("allow", "TLS if offered"),
+    ]),
+);
+const OPERATION: Param = p(
+    "operation",
+    "Action",
+    Choice(&[
+        ("select", "Select"),
+        ("insert", "Insert"),
+        ("update", "Update"),
+        ("upsert", "Insert or update"),
+        ("executeQuery", "Execute query"),
+        ("deleteTable", "Delete"),
+        ("listSchemas", "List schemas"),
+        ("listTables", "List tables"),
+        ("listColumns", "List columns"),
+    ]),
+);
+const SCHEMA: Param =
+    p("schema", "Schema", Lookup("listSchemas", false)).when("operation", SCHEMA_ACTIONS);
+const TABLE: Param =
+    p("table", "Table", Lookup("listTables", false)).when("operation", NAMING_ACTIONS);
+const NAMING_ACTIONS: &[&str] = &[
+    "select",
+    "insert",
+    "update",
+    "upsert",
+    "deleteTable",
+    "listColumns",
+];
+const SCHEMA_ACTIONS: &[&str] = &[
+    "select",
+    "insert",
+    "update",
+    "upsert",
+    "deleteTable",
+    "listTables",
+    "listColumns",
+];
+const WRITES: &[&str] = &["insert", "update", "upsert"];
+const SQL_QUERY: Param = p("query", "Query", Code).when("operation", &["executeQuery"]);
+const QUERY_VALUES: Param = p(
+    "options/queryReplacement",
+    "Query parameters",
+    Values("parameter"),
+)
+.hint("The first is $1, the second $2 and so on. Each may be an expression: ={{ $json.email }}")
+.optional()
+.when("operation", &["executeQuery"]);
+const DELETE_COMMAND: Param = p(
+    "deleteCommand",
+    "Delete",
+    Choice(&[
+        ("truncate", "All rows"),
+        ("delete", "Matching rows"),
+        ("drop", "The table"),
+    ]),
+)
+.when("operation", &["deleteTable"]);
+const RESTART: Param =
+    p("restartSequences", "Restart sequences", Toggle).when("operation", &["deleteTable"]);
+const CASCADE: Param = p("options/cascade", "Cascade", Toggle).when("operation", &["deleteTable"]);
+const CONDITIONS: Param = p(
+    "where",
+    "Where",
+    Rows(
+        "condition",
+        &[
+            p("column", "Column", Text),
+            p(
+                "condition",
+                "Is",
+                Choice(&[
+                    ("equal", "="),
+                    ("!=", "≠"),
+                    ("LIKE", "Like"),
+                    (">", ">"),
+                    ("<", "<"),
+                    (">=", "≥"),
+                    ("<=", "≤"),
+                    ("IS NULL", "Null"),
+                    ("IS NOT NULL", "Not null"),
+                ]),
+            ),
+            p("value", "Value", Text),
+        ],
+    ),
+)
+.when("operation", &["select", "deleteTable"]);
+const COMBINE: Param = p(
+    "combineConditions",
+    "Combine conditions with",
+    Choice(&[("AND", "And"), ("OR", "Or")]),
+)
+.when("operation", &["select", "deleteTable"]);
+const SORT_ROWS: Param = p(
+    "sort",
+    "Sort",
+    Rows(
+        "sort rule",
+        &[
+            p("column", "Column", Text),
+            p(
+                "direction",
+                "Direction",
+                Choice(&[("ASC", "Ascending"), ("DESC", "Descending")]),
+            ),
+        ],
+    ),
+)
+.when("operation", &["select"]);
+const RETURN_ALL: Param = p("returnAll", "Return all rows", Toggle).when("operation", &["select"]);
+const ROW_LIMIT: Param = p("limit", "Limit", Number).when("returnAll", &["false"]);
+const DATA_MODE: Param = p(
+    "dataMode",
+    "Columns",
+    Choice(&[
+        ("autoMapInputData", "From the input"),
+        ("defineBelow", "Set below"),
+    ]),
+)
+.when("operation", WRITES);
+const VALUES_TO_SEND: Param = p("valuesToSend", "Values to send", Json)
+    .hint(r#"For example {"name": "${ .name }"}"#)
+    .when("dataMode", &["defineBelow"]);
+const MATCH_ON: Param = p(
+    "columnsToMatchOn",
+    "Columns to match on",
+    Lookup("listColumns", true),
+)
+.when("operation", &["update", "upsert"]);
+const SKIP: Param =
+    p("options/skipOnConflict", "Skip rows that conflict", Toggle).when("operation", &["insert"]);
+const EMPTY_AS_NULL: Param = p(
+    "options/replaceEmptyStrings",
+    "Write empty texts as null",
+    Toggle,
+)
+.when("operation", WRITES);
+const RETURNED: Param = p("options/outputColumns", "Output columns", Lines)
+    .hint("One per line. Leave empty for all.")
+    .when("operation", &["select", "insert", "update", "upsert"]);
+const BATCHING: Param = p(
+    "options/queryBatching",
+    "Query batching",
+    Choice(&[
+        ("single", "Together"),
+        ("independently", "Independently"),
+        ("transaction", "Transaction"),
+    ]),
+);
+const CARRY_ON: Param = p("continueOnFail", "Continue on failure", Toggle);
+const LARGE_NUMBERS: Param = p(
+    "options/largeNumbersOutput",
+    "Large numbers as",
+    Choice(&[("text", "Text"), ("numbers", "Numbers")]),
+);
+const TIMEOUT: Param = p(
+    "options/connectionTimeout",
+    "Connection timeout (seconds)",
+    Number,
+);
+const CREDENTIALS: Param = p("credentials", "Credentials", Text)
+    .hint("Connection settings kept in a secret, such as ${ $secrets.database }")
+    .optional();
+const CA: Param = p("caCertificate", "Certificate authority (PEM)", Area).optional();
+const CERTIFICATE: Param = p("clientCertificate", "Client certificate (PEM)", Area).optional();
+const KEY: Param = p("clientPrivateKey", "Client key (PEM)", Secret).optional();
+const UNCHECKED: Param = p("allowUnauthorizedCerts", "Ignore SSL issues", Toggle).optional();
+const SSH_TUNNEL: Param = p("sshTunnel", "Through an SSH tunnel", Toggle).optional();
+const SSH_ON: &[&str] = &["true"];
+const SSH_HOST: Param = p("sshHost", "SSH host", Text)
+    .optional()
+    .when("sshTunnel", SSH_ON);
+const SSH_PORT: Param = p("sshPort", "SSH port", Number)
+    .optional()
+    .when("sshTunnel", SSH_ON);
+const SSH_USER: Param = p("sshUser", "SSH user", Text)
+    .optional()
+    .when("sshTunnel", SSH_ON);
+const SSH_AUTH: Param = p(
+    "sshAuthenticateWith",
+    "SSH sign in with",
+    Choice(&[("password", "Password"), ("privateKey", "Private key")]),
+)
+.when("sshTunnel", SSH_ON);
+const SSH_PASSWORD: Param = p("sshPassword", "SSH password", Secret)
+    .optional()
+    .when("sshTunnel", SSH_ON);
+const SSH_KEY: Param = p("privateKey", "SSH private key (PEM)", Secret)
+    .optional()
+    .when("sshTunnel", SSH_ON);
+const SSH_PASSPHRASE: Param = p("passphrase", "Key passphrase", Secret)
+    .optional()
+    .when("sshTunnel", SSH_ON);
+const SSH_FINGERPRINT: Param = p("sshHostFingerprint", "SSH host fingerprint", Text)
+    .hint("SHA256:... Without it any server key is accepted.")
+    .optional()
+    .when("sshTunnel", SSH_ON);
+const AFTER_COLUMN: Param = p(
+    "startAfter/column",
+    "Start after: column",
+    Lookup("listColumns", false),
+)
+.optional()
+.when("operation", &["select"]);
+const AFTER_VALUE: Param = p("startAfter/value", "Start after: value", Text)
+    .optional()
+    .when("operation", &["select"]);
+const DISTINCT: Param = p("options/selectDistinct", "Distinct rows only", Toggle)
+    .optional()
+    .when("operation", &["select"]);
+const DETAILED: Param = p("options/detailedOutput", "Show the statements run", Toggle).optional();
+const COPY: Param = p("options/useCopy", "Bulk insert with COPY", Toggle)
+    .optional()
+    .when("operation", &["insert"]);
+const LOAD_DATA: Param = p("options/useLoadData", "Bulk insert with LOAD DATA", Toggle)
+    .optional()
+    .when("operation", &["insert"]);
+const DECIMALS: Param = p("options/decimalNumbers", "Decimals as numbers", Toggle).optional();
+
+const MSSQL: &[Param] = &[
+    CREDENTIALS,
+    p("server", "Server", Text),
+    PORT,
+    p("database", "Database", Text),
+    SQL_USER,
+    PASSWORD,
+    p("tls", "Encrypt", Toggle),
+    UNCHECKED,
+    CA,
+    SSH_TUNNEL,
+    SSH_HOST,
+    SSH_PORT,
+    SSH_USER,
+    SSH_AUTH,
+    SSH_PASSWORD,
+    SSH_KEY,
+    SSH_PASSPHRASE,
+    SSH_FINGERPRINT,
+    OPERATION,
+    SCHEMA,
+    TABLE,
+    SQL_QUERY,
+    QUERY_VALUES,
+    DELETE_COMMAND,
+    DATA_MODE,
+    VALUES_TO_SEND,
+    MATCH_ON,
+    CONDITIONS,
+    COMBINE,
+    SORT_ROWS,
+    RETURN_ALL,
+    ROW_LIMIT,
+    AFTER_COLUMN,
+    AFTER_VALUE,
+    RETURNED,
+    DISTINCT,
+    EMPTY_AS_NULL,
+    BATCHING,
+    CARRY_ON,
+    DETAILED,
+    LARGE_NUMBERS,
+    TIMEOUT,
+];
+const ORACLE: &[Param] = &[
+    CREDENTIALS,
+    p("connectionString", "Connection string", Text).hint("host:port/service"),
+    SQL_USER,
+    PASSWORD,
+    OPERATION,
+    SCHEMA,
+    TABLE,
+    SQL_QUERY,
+    QUERY_VALUES,
+    DELETE_COMMAND,
+    CASCADE,
+    DATA_MODE,
+    VALUES_TO_SEND,
+    MATCH_ON,
+    CONDITIONS,
+    COMBINE,
+    SORT_ROWS,
+    RETURN_ALL,
+    ROW_LIMIT,
+    AFTER_COLUMN,
+    AFTER_VALUE,
+    DISTINCT,
+    EMPTY_AS_NULL,
+    BATCHING,
+    CARRY_ON,
+    DETAILED,
+    LARGE_NUMBERS,
+];
+const REDIS: &[Param] = &[
+    CREDENTIALS,
+    HOST,
+    PORT,
+    USER,
+    PASSWORD,
+    p("database", "Database number", Number),
+    p("ssl", "Use TLS", Toggle).optional(),
+    p("disableTlsVerification", "Ignore SSL issues", Toggle).optional(),
+    CA,
+    CERTIFICATE,
+    KEY,
+    p(
+        "operation",
+        "Action",
+        Choice(&[
+            ("get", "Get"),
+            ("set", "Set"),
+            ("delete", "Delete"),
+            ("incr", "Increment"),
+            ("keys", "Keys"),
+            ("info", "Info"),
+            ("llen", "List length"),
+            ("push", "Push to list"),
+            ("pop", "Pop from list"),
+            ("publish", "Publish"),
+        ]),
+    ),
+    p("key", "Key", Text).when("operation", &["get", "set", "delete", "incr"]),
+    p("value", "Value", Text).when("operation", &["set"]),
+    p(
+        "keyType",
+        "Key type",
+        Choice(&[
+            ("automatic", "Automatic"),
+            ("string", "Text"),
+            ("hash", "Hash"),
+            ("list", "List"),
+            ("sets", "Set"),
+        ]),
+    )
+    .when("operation", &["get", "set"]),
+    p("valueIsJSON", "The hash is JSON", Toggle)
+        .optional()
+        .when("keyType", &["hash"]),
+    p("keyPattern", "Key pattern", Text).when("operation", &["keys"]),
+    p("getValues", "Get the values too", Toggle)
+        .optional()
+        .when("operation", &["keys"]),
+    p("list", "List", Text).when("operation", &["llen", "push", "pop"]),
+    p("channel", "Channel", Text).when("operation", &["publish"]),
+    p("messageData", "Message", Text).when("operation", &["publish", "push"]),
+    p("tail", "At the end of the list", Toggle)
+        .optional()
+        .when("operation", &["push", "pop"]),
+    p("propertyName", "Put it in", Text).when("operation", &["get", "pop"]),
+    p("expire", "Expire", Toggle)
+        .optional()
+        .when("operation", &["set", "incr"]),
+    p("ttl", "Seconds to live", Number)
+        .optional()
+        .when("expire", &["true"]),
+    CARRY_ON,
+];
+const MONGODB: &[Param] = &[
+    CREDENTIALS,
+    p("connectionString", "Connection string", Secret)
+        .hint("Instead of the host and user below.")
+        .optional(),
+    HOST,
+    PORT,
+    p("database", "Database", Text),
+    USER,
+    PASSWORD,
+    p("tls", "Use TLS", Toggle).optional(),
+    p("ca", "Certificate authority (PEM)", Area).optional(),
+    p("cert", "Client certificate (PEM)", Area).optional(),
+    p("key", "Client key (PEM)", Secret).optional(),
+    UNCHECKED,
+    p(
+        "operation",
+        "Action",
+        Choice(&[
+            ("find", "Find"),
+            ("insert", "Insert"),
+            ("update", "Update"),
+            ("findOneAndUpdate", "Find and update"),
+            ("findOneAndReplace", "Find and replace"),
+            ("delete", "Delete"),
+            ("aggregate", "Aggregate"),
+            ("listSearchIndexes", "List search indexes"),
+            ("createSearchIndex", "Create search index"),
+            ("updateSearchIndex", "Update search index"),
+            ("dropSearchIndex", "Drop search index"),
+        ]),
+    ),
+    p("collection", "Collection", Text),
+    p("indexName", "Index name", Text).optional().when(
+        "operation",
+        &[
+            "listSearchIndexes",
+            "createSearchIndex",
+            "updateSearchIndex",
+            "dropSearchIndex",
+        ],
+    ),
+    p(
+        "indexType",
+        "Index type",
+        Choice(&[("vectorSearch", "Vector search"), ("search", "Search")]),
+    )
+    .optional()
+    .when("operation", &["createSearchIndex"]),
+    p("indexDefinition", "Index definition (JSON)", Code)
+        .optional()
+        .when("operation", &["createSearchIndex", "updateSearchIndex"]),
+    p("query", "Query (JSON)", Code).when("operation", &["find", "delete", "aggregate"]),
+    p("fields", "Fields", Text)
+        .hint("Separated by commas.")
+        .optional()
+        .when(
+            "operation",
+            &["insert", "update", "findOneAndUpdate", "findOneAndReplace"],
+        ),
+    p("updateKey", "Match on", Text).optional().when(
+        "operation",
+        &["update", "findOneAndUpdate", "findOneAndReplace"],
+    ),
+    p("upsert", "Insert when there is none", Toggle)
+        .optional()
+        .when(
+            "operation",
+            &["update", "findOneAndUpdate", "findOneAndReplace"],
+        ),
+    p("options/limit", "Limit", Number)
+        .optional()
+        .when("operation", &["find"]),
+    p("options/skip", "Skip", Number)
+        .optional()
+        .when("operation", &["find"]),
+    p("options/sort", "Sort (JSON)", Text)
+        .optional()
+        .when("operation", &["find"]),
+    p("options/projection", "Projection (JSON)", Text)
+        .optional()
+        .when("operation", &["find"]),
+    CARRY_ON,
+];
+
+const POSTGRES: &[Param] = &[
+    CREDENTIALS,
+    SQL_HOST,
+    PORT,
+    p("database", "Database", Text),
+    SQL_USER,
+    PASSWORD,
+    SSL,
+    UNCHECKED,
+    CA,
+    CERTIFICATE,
+    KEY,
+    SSH_TUNNEL,
+    SSH_HOST,
+    SSH_PORT,
+    SSH_USER,
+    SSH_AUTH,
+    SSH_PASSWORD,
+    SSH_KEY,
+    SSH_PASSPHRASE,
+    SSH_FINGERPRINT,
+    OPERATION,
+    SCHEMA,
+    TABLE,
+    SQL_QUERY,
+    QUERY_VALUES,
+    DELETE_COMMAND,
+    RESTART,
+    CASCADE,
+    DATA_MODE,
+    VALUES_TO_SEND,
+    MATCH_ON,
+    CONDITIONS,
+    COMBINE,
+    SORT_ROWS,
+    RETURN_ALL,
+    ROW_LIMIT,
+    AFTER_COLUMN,
+    AFTER_VALUE,
+    DISTINCT,
+    COPY,
+    DETAILED,
+    RETURNED,
+    SKIP,
+    EMPTY_AS_NULL,
+    BATCHING,
+    CARRY_ON,
+    LARGE_NUMBERS,
+    TIMEOUT,
+];
+const MYSQL: &[Param] = &[
+    CREDENTIALS,
+    SQL_HOST,
+    PORT,
+    p("database", "Database", Text),
+    SQL_USER,
+    PASSWORD,
+    SSL,
+    UNCHECKED,
+    CA,
+    CERTIFICATE,
+    KEY,
+    SSH_TUNNEL,
+    SSH_HOST,
+    SSH_PORT,
+    SSH_USER,
+    SSH_AUTH,
+    SSH_PASSWORD,
+    SSH_KEY,
+    SSH_PASSPHRASE,
+    SSH_FINGERPRINT,
+    OPERATION,
+    SCHEMA,
+    TABLE,
+    SQL_QUERY,
+    QUERY_VALUES,
+    DELETE_COMMAND,
+    DATA_MODE,
+    VALUES_TO_SEND,
+    MATCH_ON,
+    CONDITIONS,
+    COMBINE,
+    SORT_ROWS,
+    RETURN_ALL,
+    ROW_LIMIT,
+    AFTER_COLUMN,
+    AFTER_VALUE,
+    DISTINCT,
+    LOAD_DATA,
+    DETAILED,
+    DECIMALS,
+    p("options/outputColumns", "Output columns", Lines)
+        .hint("One per line. Leave empty for all.")
+        .when("operation", &["select"]),
+    SKIP,
+    EMPTY_AS_NULL,
+    BATCHING,
+    CARRY_ON,
+    LARGE_NUMBERS,
+    TIMEOUT,
+];
+const SQLITE: &[Param] = &[
+    p("database", "Database file", Text).hint("A file in the files folder."),
+    OPERATION,
+    TABLE,
+    SQL_QUERY,
+    QUERY_VALUES,
+    DELETE_COMMAND,
+    DATA_MODE,
+    VALUES_TO_SEND,
+    MATCH_ON,
+    CONDITIONS,
+    COMBINE,
+    SORT_ROWS,
+    RETURN_ALL,
+    ROW_LIMIT,
+    AFTER_COLUMN,
+    AFTER_VALUE,
+    DISTINCT,
+    DETAILED,
+    RETURNED,
+    SKIP,
+    EMPTY_AS_NULL,
+    BATCHING,
+    CARRY_ON,
+    TIMEOUT,
+];
+
 /// The settings of an OpenAPI call. Its panel also offers the call target. HTTP calls have a
 /// view of their own.
 pub(crate) fn for_call(definition: &serde_json::Value) -> Option<&'static [Param]> {
@@ -861,7 +1447,13 @@ pub(crate) fn core(name: &str) -> Option<&'static [Param]> {
         "limit" => LIMIT,
         "markdown" => MARKDOWN,
         "merge" => MERGE,
+        "microsoftSql" => MSSQL,
+        "mongodb" => MONGODB,
+        "mysql" => MYSQL,
+        "oracle" => ORACLE,
+        "postgres" => POSTGRES,
         "readWriteFile" => READ_WRITE,
+        "redis" => REDIS,
         "removeDuplicates" => REMOVE_DUPLICATES,
         "renameKeys" => RENAME_KEYS,
         "respondToWebhook" => WEBHOOK,
@@ -869,6 +1461,7 @@ pub(crate) fn core(name: &str) -> Option<&'static [Param]> {
         "sendEmail" => EMAIL,
         "sort" => SORT,
         "splitOut" => SPLIT_OUT,
+        "sqlite" => SQLITE,
         "ssh" => SSH,
         "summarize" => SUMMARIZE,
         "timeSaved" => TIME_SAVED,

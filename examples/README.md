@@ -22,6 +22,13 @@ cargo run -p ows-examples --bin workflow-set
 cargo run -p ows-examples --bin workflow-listen
 ```
 
+[`sqlite-sales-report.yaml`](workflows/sqlite-sales-report.yaml) reads orders
+from one SQLite table, transforms them in several steps and writes a report to
+another. It creates its own sample data:
+
+```sh
+cargo run -p ows-cli -- run examples/workflows/sqlite-sales-report.yaml --files-dir data
+```
+
 For a larger set of workflow definitions (the official OWS examples), see
-`tests/fixtures` and the `OWS_SPEC_REPO`-driven test in
-`crates/ows/tests/examples.rs`.
+`crates/ows/tests/fixtures/ows_examples` and `crates/ows/tests/examples.rs`.

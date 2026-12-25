@@ -543,7 +543,7 @@ fn compile_data(input: Option<&dsl_models::InputDataModelDefinition>) -> DataDef
     input
         .map(|i| DataDef {
             schema: i.schema.as_ref().map(compile_schema),
-            transform: i.from.as_ref().and_then(value_to_string),
+            transform: i.from.clone(),
         })
         .unwrap_or_default()
 }
@@ -552,7 +552,7 @@ fn compile_output(output: Option<&dsl_models::OutputDataModelDefinition>) -> Dat
     output
         .map(|o| DataDef {
             schema: o.schema.as_ref().map(compile_schema),
-            transform: o.as_.as_ref().and_then(value_to_string),
+            transform: o.as_.clone(),
         })
         .unwrap_or_default()
 }
@@ -570,10 +570,6 @@ fn compile_schema(s: &dsl_models::SchemaDefinition) -> SchemaDef {
             dsl_models::OneOfEndpointDefinitionOrUri::Endpoint(e) => e.uri.clone(),
         }),
     }
-}
-
-fn value_to_string(v: &serde_json::Value) -> Option<String> {
-    v.as_str().map(|s| s.to_string())
 }
 
 fn common_fields(task: &TaskDefinition) -> &dsl_models::TaskDefinitionFields {

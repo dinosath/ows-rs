@@ -4,6 +4,33 @@
 
 ### Added
 
+- Database nodes modelled on n8n's: `core.postgres`, `core.mysql`, `core.sqlite`,
+  `core.microsoftSql`, `core.oracle` (behind the `oracle` feature), `core.redis` and
+  `core.mongodb` (search indexes included), with shared credentials, TLS, SSH tunnels,
+  connection reuse, bulk inserts and settings panels in the editor.
+- A PostgreSQL trigger: `ows listen` and `ows_core_nodes::PostgresTrigger`.
+- The `core.*` nodes run in `ows run` (`--files-dir`) and in any runtime through
+  `ows_core_nodes::register`, not only in the playground. The crate `ows-nodes` is now
+  `ows-core-nodes`.
+- The editor can load schema, table and column names, for a host that answers
+  `EditorEvent::ListDatabase`.
+- The editor gives each query parameter of a database node its own input.
+- `examples/workflows/sqlite-sales-report.yaml` shows a multi step SQLite workflow.
+
+### Fixed
+
+- `input.from`, `output.as` and `export.as` written as objects were ignored.
+- Expressions nested in a `set` object, in gRPC `arguments` and in `listen` filters were
+  not evaluated.
+- A task skipped by `if` still followed its `then`.
+- OpenAPI calls ignored a Swagger 2 `host` and `basePath`, and relative server URLs.
+- `ows run` could not make the specification's gRPC call (`grpc-native` is now on).
+
+### Changed
+
+- `startswith` and `endswith` answer `false` for a value that is not a text, where jq
+  fails.
+- JavaScript scripts that call `readLine()` get one that reads standard input.
 - `ows-axum`: Axum 0.8 integration. Workflows declaring
   `document.metadata.http` become custom routes (flat input mapping,
   `httpResponse` envelopes, RFC 9457 problem responses); a generic `/flow`

@@ -30,7 +30,7 @@ pub(crate) fn child_pointer(parent: &str, key: &str) -> String {
 /// What typed text means for a field of this kind, or `None` while it means nothing yet.
 fn read_field(kind: FieldKind, raw: String) -> Option<Value> {
     Some(match kind {
-        FieldKind::Text | FieldKind::Secret => Value::String(raw),
+        FieldKind::Text | FieldKind::Secret | FieldKind::Item(_) => Value::String(raw),
         FieldKind::Integer => Value::from(raw.trim().parse::<i64>().ok()?),
         FieldKind::Decimal => {
             Value::Number(serde_json::Number::from_f64(raw.trim().parse().ok()?)?)
@@ -188,7 +188,7 @@ impl WorkflowEditor {
     }
 
     /// Writes what a field holds, taking an emptied optional setting out of the task.
-    fn apply_field(
+    pub(crate) fn apply_field(
         &mut self,
         target: &FormTarget,
         pointer: &str,
@@ -197,6 +197,9 @@ impl WorkflowEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let FieldKind::Item(index) = kind {
+            return self.apply_item(target, pointer, index, value, window, cx);
+        }
         let FieldKind::Optional { keep, .. } = kind else {
             return self.apply_form_value(target, pointer, value, window, cx);
         };
@@ -223,6 +226,36 @@ impl WorkflowEditor {
         if doc != before {
             self.commit(&doc, window, cx);
         }
+    }
+
+    /// Writes one entry of a list of values. The entries that were not typed in keep their
+    /// types, and a list written as one text becomes a list.
+    fn apply_item(
+        &mut self,
+        target: &FormTarget,
+        pointer: &str,
+        index: usize,
+        value: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (FormTarget::Task(name), Some((list, _))) = (target, pointer.rsplit_once('/')) else {
+            return;
+        };
+        let document = self.document();
+        let held = document["do"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|task| task_name(task).as_deref() == Some(name.as_str()))
+            .and_then(task_definition)
+            .and_then(|definition| definition.pointer(list).cloned());
+        let mut values = entries(held.as_ref());
+        let Some(slot) = values.get_mut(index) else {
+            return;
+        };
+        *slot = value;
+        self.apply_form_value(target, list, Value::Array(values), window, cx);
     }
 
     /// A single-line input for a scalar field. It is made once and kept, so typing keeps its place.
@@ -752,6 +785,40 @@ pub(crate) fn labelled(label: impl Into<SharedString>, control: impl IntoElement
         .child(control)
 }
 
+/// The entries of a list of values. A workflow may also write them as one text, separated by
+/// commas outside brackets, where the `=` of an n8n expression stands for each of them.
+pub(crate) fn entries(held: Option<&Value>) -> Vec<Value> {
+    let source = match held {
+        None | Some(Value::Null) => return Vec::new(),
+        Some(Value::Array(values)) => return values.clone(),
+        Some(Value::String(source)) if source.trim().is_empty() => return Vec::new(),
+        Some(Value::String(source)) => source,
+        Some(other) => return vec![other.clone()],
+    };
+    let template = source.strip_prefix('=').filter(|rest| rest.contains("{{"));
+    let text = template.unwrap_or(source);
+    let (mut parts, mut depth, mut start) = (Vec::new(), 0_i32, 0);
+    for (at, character) in text.char_indices() {
+        match character {
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => depth -= 1,
+            ',' if depth <= 0 => {
+                parts.push(&text[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+        .into_iter()
+        .map(|part| match part.trim() {
+            part if template.is_some() && part.contains("{{") => Value::String(format!("={part}")),
+            part => Value::String(part.to_owned()),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -793,6 +860,14 @@ mod tests {
             Some(json!("${ .count }"))
         );
         assert_eq!(read(FieldKind::Lines, "a\n\nb"), Some(json!(["a", "b"])));
+        assert_eq!(
+            entries(Some(&json!("={{ $json.a }}, {{ [1, 2] }}, x"))),
+            [json!("={{ $json.a }}"), json!("={{ [1, 2] }}"), json!("x")]
+        );
+        assert_eq!(
+            entries(Some(&json!(["a, b", 5]))),
+            [json!("a, b"), json!(5)]
+        );
         assert_eq!(read(FieldKind::Json, "${ . }"), Some(json!("${ . }")));
         assert_eq!(read(FieldKind::Json, "{\"id\": 1}"), Some(json!({"id": 1})));
         // Half-typed JSON is not saved over what was there.

@@ -203,6 +203,23 @@ impl WorkflowEditor {
                     ))
                     .into_any_element()
             }
+            Control::Lookup(operation, lines) => {
+                let kind = if lines {
+                    FieldKind::Lines
+                } else {
+                    written(FieldKind::Text, false)
+                };
+                self.lookup_field(
+                    target,
+                    &pointer,
+                    param.label,
+                    operation,
+                    kind,
+                    held,
+                    window,
+                    cx,
+                )
+            }
             Control::Lines => {
                 let lines: Vec<&str> = held
                     .and_then(Value::as_array)
@@ -308,6 +325,9 @@ impl WorkflowEditor {
                 }
                 row.into_any_element()
             }
+            Control::Values(noun) => {
+                self.value_list(target, &pointer, param.label, noun, keep, held, window, cx)
+            }
             Control::Rows(noun, columns) => {
                 return self.param_rows(target, &pointer, param, noun, columns, held, window, cx);
             }
@@ -317,6 +337,86 @@ impl WorkflowEditor {
                 field.child(div().text_xs().text_color(color(MUTED)).child(param.hint))
             })
             .into_any_element()
+    }
+
+    /// An input for each value of a list, with buttons to add and remove them.
+    #[allow(clippy::too_many_arguments)]
+    fn value_list(
+        &mut self,
+        target: &FormTarget,
+        pointer: &str,
+        label: &'static str,
+        noun: &'static str,
+        keep: usize,
+        held: Option<&Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let values = crate::forms::entries(held);
+        let mut list = div().w_full().flex().flex_col().gap_2();
+        for (index, value) in values.iter().enumerate() {
+            let number = index + 1;
+            let input = self.form_input(
+                target,
+                &format!("{pointer}/{index}"),
+                shown(Some(value)),
+                FieldKind::Item(index),
+                window,
+                cx,
+            );
+            let mut without = values.clone();
+            without.remove(index);
+            let (target, pointer) = (target.clone(), pointer.to_owned());
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&input).aria_label(format!("{label} {number}"))),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "remove-value-{pointer}-{index}"
+                        )))
+                        .ghost()
+                        .small()
+                        .label("Remove")
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                // The entries below move up, so their inputs must be rebuilt.
+                                this.forget_form_inputs();
+                                // An empty list takes the setting out.
+                                let next = if without.is_empty() {
+                                    Value::Null
+                                } else {
+                                    Value::Array(without.clone())
+                                };
+                                let kind = FieldKind::Optional { keep, json: false };
+                                this.apply_field(&target, &pointer, kind, next, window, cx);
+                            },
+                        )),
+                    ),
+            );
+        }
+        let mut longer = values;
+        longer.push(json!(""));
+        let (target, pointer) = (target.clone(), pointer.to_owned());
+        list.child(
+            div().flex().child(
+                Button::new(SharedString::from(format!("add-value-{pointer}")))
+                    .outline()
+                    .small()
+                    .label(format!("Add {noun}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let next = Value::Array(longer.clone());
+                        this.apply_form_value(&target, &pointer, next, window, cx);
+                    })),
+            ),
+        )
+        .into_any_element()
     }
 
     /// A list of small forms, with a button to add and remove entries.
@@ -435,7 +535,16 @@ mod tests {
     #[test]
     fn every_default_setting_of_a_core_node_has_a_field() {
         let mut missing = Vec::new();
-        for (label, source) in crate::core_node_workflows() {
+        let databases = crate::catalog::NODE_TYPES
+            .iter()
+            .filter(|node| {
+                matches!(node.ows, crate::catalog::Ows::Core(name) if ["postgres", "mysql", "sqlite", "microsoftSql", "oracle", "redis", "mongodb"].contains(&name))
+            })
+            .map(|node| {
+                let definition = crate::catalog::node_definition(node);
+                (node.label, json!({"do": [{ "query": definition }]}).to_string())
+            });
+        for (label, source) in crate::core_node_workflows().into_iter().chain(databases) {
             let workflow: Value = serde_json::from_str(&source).unwrap();
             let task = workflow["do"][0]
                 .as_object()
@@ -462,6 +571,7 @@ mod tests {
                 .flatten()
                 .map(|(key, _)| key)
             {
+                // A setting with fields below it, such as `startAfter/column`, has them.
                 if !params.iter().any(|param| param.key == key) {
                     missing.push(format!("{label}: {key}"));
                 }

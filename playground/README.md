@@ -28,7 +28,7 @@ Workflows are run by the `ows` runtime, the same one `ows-cli` uses, on a
 thread of their own on the desktop and on the page's event loop on the web. The
 playground adds:
 
-- the n8n `core.*` nodes from `crates/ows-nodes`;
+- the n8n `core.*` nodes from `crates/ows-core-nodes`;
 - JavaScript `run.script` tasks, whose `return` value is the task's output
   (other languages are not run);
 - on the desktop, JavaScript runtime expressions (`evaluate.language: js`); the

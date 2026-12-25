@@ -136,14 +136,7 @@ impl FunctionInvoker for OpenApiInvoker {
                 ))
             })?;
 
-            // Build the base URL from the spec server or the document origin.
-            let server_url = spec
-                .get("servers")
-                .and_then(|s| s.get(0))
-                .and_then(|s| s.get("url"))
-                .and_then(|u| u.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| doc_uri.clone());
+            let server_url = openapi_server(&spec, &doc_uri);
 
             // Resolve parameters.
             let parameters = args
@@ -636,6 +629,45 @@ fn resolve_body(
     // Interpolate expressions recursively within the body.
     let resolved = interpolate_value(inner, body, ctx)?;
     Ok(Some(resolved))
+}
+
+/// The address an OpenAPI document's operations are under: OpenAPI 3's first
+/// server, or Swagger 2's `schemes`, `host` and `basePath`. What is not said
+/// comes from where the document was read.
+#[cfg(feature = "http")]
+fn openapi_server(spec: &Value, document: &str) -> String {
+    let text = |key: &str| spec.get(key).and_then(Value::as_str);
+    let origin = url::Url::parse(document).ok();
+    if spec.get("swagger").is_some() {
+        let listed: Vec<&str> = spec["schemes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let own = origin.as_ref().map_or("https", url::Url::scheme);
+        let scheme = if listed.contains(&own) {
+            own
+        } else {
+            listed.first().copied().unwrap_or(own)
+        };
+        let host = text("host").map(str::to_owned).or_else(|| {
+            let url = origin.as_ref()?;
+            let host = url.host_str()?;
+            Some(match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_owned(),
+            })
+        });
+        if let Some(host) = host {
+            return format!("{scheme}://{host}{}", text("basePath").unwrap_or_default());
+        }
+    }
+    let server = spec["servers"][0]["url"].as_str().unwrap_or("/");
+    match origin.and_then(|origin| origin.join(server).ok()) {
+        Some(url) => url.to_string(),
+        None => server.to_owned(),
+    }
 }
 
 #[cfg(feature = "http")]

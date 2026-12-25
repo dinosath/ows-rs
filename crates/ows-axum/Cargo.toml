@@ -29,6 +29,7 @@ chrono = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+ows-core-nodes = { path = "../ows-core-nodes" }
 axum = { version = "0.8", features = ["tokio", "http1"] }
 tokio = { workspace = true, features = ["net", "signal"] }
 tracing-subscriber = { workspace = true }

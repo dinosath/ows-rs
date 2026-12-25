@@ -89,7 +89,7 @@ fn task_set(
         SetValues::Map(entries) => {
             let mut out = Map::new();
             for (k, v) in entries {
-                let resolved = eval_interpolation(inner, v, expr_ctx)?;
+                let resolved = deep_interpolate(inner, v, expr_ctx)?;
                 out.insert(k.clone(), resolved);
             }
             Ok(Value::Object(out))
@@ -871,11 +871,11 @@ async fn foreach_item(
     let mut output = exec_scope(inner, workflow, &fe.body, exec_ctx, &item, None).await?;
     if let Some(source) = &fe.output.transform {
         let vars = exec_ctx.variables(&item, &output, None);
-        output = eval_expr(inner, source, &output, &vars, None)?;
+        output = crate::engine::eval_transform(inner, source, &output, &vars, None)?;
     }
     if let Some(source) = &fe.export.transform {
         let vars = exec_ctx.variables(&item, &output, None);
-        let context = eval_expr(inner, source, &output, &vars, None)?;
+        let context = crate::engine::eval_transform(inner, source, &output, &vars, None)?;
         exec_ctx.set_context(context).await;
     }
 
@@ -1290,6 +1290,20 @@ fn inline_authentications(
     Ok(())
 }
 
+/// Gives a JavaScript script the `readLine()` that the specification's examples
+/// read standard input with, and Node does not have.
+fn with_read_line(language: &str, code: String) -> String {
+    if !matches!(language, "js" | "javascript" | "node") || !code.contains("readLine(") {
+        return code;
+    }
+    // A property rather than a declaration, so the script may declare its own.
+    format!(
+        "globalThis.readLine = (() => {{ let lines; return () => {{ \
+         lines ??= require('fs').readFileSync(0, 'utf8').split('\\n'); \
+         return lines.shift(); }}; }})();\n{code}"
+    )
+}
+
 /// A `run` process with its expressions evaluated.
 enum Job {
     Shell {
@@ -1334,6 +1348,7 @@ async fn task_run(
                 }
                 _ => interpolate_string(inner, &script.code, expr_ctx)?,
             };
+            let code = with_read_line(&script.language, code);
             let code = if script.variables.is_empty() {
                 code
             } else {
@@ -1722,30 +1737,61 @@ fn values_equal(a: &Value, b: &Value) -> bool {
 
 /// Builds an event matcher from a filter's `with` constraints.
 fn build_matcher(
-    _inner: &Arc<RuntimeInner>,
+    inner: &Arc<RuntimeInner>,
     filter: &EventFilterDef,
-    _expr_ctx: &ExpressionContext,
+    expr_ctx: &ExpressionContext,
 ) -> Result<ows_events::EventMatcher, WorkflowError> {
     use ows_events::{EventMatcher, FieldConstraint};
     let mut matcher = EventMatcher::new();
-    if let Some(t) = filter.with.get("type").and_then(|v| v.as_str()) {
-        matcher.type_ = Some(t.to_string());
-    }
-    if let Some(s) = filter.with.get("source").and_then(|v| v.as_str()) {
-        matcher.source = Some(s.to_string());
-    }
-    if let Some(s) = filter.with.get("subject").and_then(|v| v.as_str()) {
-        matcher.subject = Some(s.to_string());
-    }
+    let vars = expr_ctx.as_variable_map();
     for (key, expected) in &filter.with {
-        match key.as_str() {
-            "type" | "source" | "subject" => {}
-            _ => matcher
+        let expression = expected
+            .as_str()
+            .filter(|text| text.trim_start().starts_with("${"));
+        match (key.as_str(), expression) {
+            (_, Some(source)) => matcher.attributes.push((
+                key.clone(),
+                expression_constraint(inner, key, source, &vars),
+            )),
+            ("type", None) => matcher.type_ = expected.as_str().map(str::to_string),
+            ("source", None) => matcher.source = expected.as_str().map(str::to_string),
+            ("subject", None) => matcher.subject = expected.as_str().map(str::to_string),
+            (_, None) => matcher
                 .attributes
                 .push((key.clone(), FieldConstraint::Equals(expected.clone()))),
         }
     }
     Ok(matcher)
+}
+
+/// A filter attribute written as an expression, which is asked about that
+/// attribute of each event: `true` or `false` decides, and any other result is
+/// the value the attribute has to have. One that fails does not match, since the
+/// event may simply not be shaped for it.
+fn expression_constraint(
+    inner: &Arc<RuntimeInner>,
+    key: &str,
+    source: &str,
+    vars: &Map<String, Value>,
+) -> ows_events::FieldConstraint {
+    let (inner, key, source, vars) = (
+        inner.clone(),
+        key.to_string(),
+        source.to_string(),
+        vars.clone(),
+    );
+    ows_events::FieldConstraint::Expression(Box::new(move |event| {
+        let envelope = serde_json::to_value(event).unwrap_or(Value::Null);
+        let attribute = envelope.get(&key).cloned().unwrap_or(Value::Null);
+        match inner
+            .engine()
+            .evaluate_interpolation(&source, &attribute, &vars)
+        {
+            Ok(Value::Bool(matched)) => matched,
+            Ok(wanted) => ows_events::values_equal(&attribute, &wanted),
+            Err(_) => false,
+        }
+    }))
 }
 
 /// Builds a compiled listen filter from an event filter definition.

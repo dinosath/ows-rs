@@ -1,17 +1,17 @@
 //! Each node with filled-in settings, against results worked out by hand or published ones.
 
 use super::*;
-use futures_util::future::LocalBoxFuture;
+use crate::open_session;
 use serde_json::json;
 
 struct FeedHost(&'static str);
 
 impl Host for FeedHost {
-    fn http_get(&self, _url: String) -> LocalBoxFuture<'_, Result<String, String>> {
+    fn http_get(&self, _url: String) -> HostFuture<'_, Result<String, String>> {
         Box::pin(async move { Ok(self.0.to_owned()) })
     }
 
-    fn ask(&self, question: Question) -> LocalBoxFuture<'_, Result<Map<String, Value>, String>> {
+    fn ask(&self, question: Question) -> HostFuture<'_, Result<Map<String, Value>, String>> {
         Box::pin(async move {
             Ok(question
                 .fields
@@ -27,12 +27,11 @@ fn call_in(session: &Session, name: &str, with: Value, input: Value) -> Result<V
 }
 
 fn call(name: &str, with: Value, input: Value) -> Value {
-    call_in(&Session::default(), name, with, input)
-        .unwrap_or_else(|error| panic!("{name}: {error}"))
+    call_in(&open_session(), name, with, input).unwrap_or_else(|error| panic!("{name}: {error}"))
 }
 
 fn fails(name: &str, with: Value, input: Value) -> String {
-    call_in(&Session::default(), name, with, input).expect_err(name)
+    call_in(&open_session(), name, with, input).expect_err(name)
 }
 
 fn people() -> Value {
@@ -216,7 +215,7 @@ fn crypto_jwt_and_totp_match_published_values() {
         .clone();
     let verify = |secret: &str, token: &Value| {
         call_in(
-            &Session::default(),
+            &open_session(),
             "core.jwt",
             json!({"operation": "verify", "secret": secret, "token": token}),
             Value::Null,
@@ -320,7 +319,7 @@ fn feeds() {
             "core.rss",
             &json!({"url": "https://example.com/feed"}),
             &Value::Null,
-            &Session::default(),
+            &open_session(),
             &FeedHost(feed),
         ))
     };
@@ -402,11 +401,11 @@ fn files_archives_and_images() {
 
 #[test]
 fn files_stay_inside_their_folder() {
-    let folder = std::env::temp_dir().join(format!("ows-nodes-files-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("ows-core-nodes-files-{}", std::process::id()));
     let outside = folder.with_extension("outside");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
-    let session = Session::default().with_files_in(folder.clone());
+    let session = open_session().with_files_in(folder.clone());
     let write = |path: &str| {
         call_in(
             &session,
@@ -441,7 +440,7 @@ fn files_stay_inside_their_folder() {
 
 #[test]
 fn programs_are_off_unless_allowed() {
-    let session = Session::default();
+    let session = open_session();
     {
         let (name, with) = ("core.ssh", json!({"host": "localhost", "command": "true"}));
         assert!(
@@ -459,8 +458,8 @@ fn programs_are_off_unless_allowed() {
 
 #[test]
 fn git_keeps_history_in_the_files_folder() {
-    let folder = std::env::temp_dir().join(format!("ows-nodes-git-{}", std::process::id()));
-    let session = Session::default().with_files_in(folder.clone());
+    let folder = std::env::temp_dir().join(format!("ows-core-nodes-git-{}", std::process::id()));
+    let session = open_session().with_files_in(folder.clone());
     let git = |with: Value| call_in(&session, "core.git", with, Value::Null);
     git(json!({"operation": "init"})).unwrap();
     call_in(
@@ -660,4 +659,15 @@ fn javascript() {
         )
         .contains("language model")
     );
+}
+
+#[test]
+fn what_runs_per_item_is_left_for_the_node_to_evaluate() {
+    assert!(is_raw_parameter("core.redis", "key"));
+    assert!(is_raw_parameter("core.mongodb", "query"));
+    assert!(is_raw_parameter("core.postgres", "columns"));
+    // Elsewhere the same names are ordinary parameters.
+    assert!(!is_raw_parameter("core.jwt", "key"));
+    assert!(!is_raw_parameter("core.convertToFile", "columns"));
+    assert!(!is_raw_parameter("core.redis", "credentials"));
 }

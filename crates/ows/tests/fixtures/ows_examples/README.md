@@ -7,7 +7,7 @@ Workflow Specification repository, vendored so the data-driven examples suite
 
 - Source: https://github.com/open-workflow-specification/specification
 - Path: `examples`
-- Revision: `2dd2c84170d5f3e05d58e913e9ca298dcf8d543a` (2026-08-13)
+- Revision: `65df6bbc0ce656ab843fa7146f9705ac81f28016` (2026-11-24)
 - License: Apache-2.0
 
 Every example is validated and compiled; deterministic examples are executed.

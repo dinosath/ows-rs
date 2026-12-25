@@ -203,6 +203,23 @@ impl WorkflowEditor {
                     ))
                     .into_any_element()
             }
+            Control::Lookup(operation, lines) => {
+                let kind = if lines {
+                    FieldKind::Lines
+                } else {
+                    written(FieldKind::Text, false)
+                };
+                self.lookup_field(
+                    target,
+                    &pointer,
+                    param.label,
+                    operation,
+                    kind,
+                    held,
+                    window,
+                    cx,
+                )
+            }
             Control::Lines => {
                 let lines: Vec<&str> = held
                     .and_then(Value::as_array)
@@ -435,7 +452,16 @@ mod tests {
     #[test]
     fn every_default_setting_of_a_core_node_has_a_field() {
         let mut missing = Vec::new();
-        for (label, source) in crate::core_node_workflows() {
+        let databases = crate::catalog::NODE_TYPES
+            .iter()
+            .filter(|node| {
+                matches!(node.ows, crate::catalog::Ows::Core(name) if ["postgres", "mysql", "sqlite", "microsoftSql", "oracle", "redis", "mongodb"].contains(&name))
+            })
+            .map(|node| {
+                let definition = crate::catalog::node_definition(node);
+                (node.label, json!({"do": [{ "query": definition }]}).to_string())
+            });
+        for (label, source) in crate::core_node_workflows().into_iter().chain(databases) {
             let workflow: Value = serde_json::from_str(&source).unwrap();
             let task = workflow["do"][0]
                 .as_object()
@@ -462,6 +488,7 @@ mod tests {
                 .flatten()
                 .map(|(key, _)| key)
             {
+                // A setting with fields below it, such as `startAfter/column`, has them.
                 if !params.iter().any(|param| param.key == key) {
                     missing.push(format!("{label}: {key}"));
                 }

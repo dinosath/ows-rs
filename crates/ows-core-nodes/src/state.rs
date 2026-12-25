@@ -5,10 +5,12 @@ use crate::binary::{Binary, MAX_FILE_BYTES, file_in};
 use crate::util::*;
 use crate::{Field, FieldKind, Host, Question};
 use chrono::{SecondsFormat, Utc};
+use ows_core::RuntimePolicy;
 use serde_json::{Map, Value, json};
-use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The state the nodes share. The playground keeps one for as long as it is open.
 #[derive(Default)]
@@ -16,11 +18,21 @@ pub struct Session {
     /// The folder files live in. Without one they stay in memory.
     files_dir: Option<PathBuf>,
     allow_commands: bool,
-    memory_files: RefCell<BTreeMap<String, Vec<u8>>>,
-    tables: RefCell<BTreeMap<String, Vec<Map<String, Value>>>>,
-    last_row: Cell<u64>,
-    execution_data: RefCell<Map<String, Value>>,
-    minutes_saved: Cell<i64>,
+    /// Which network destinations the nodes may reach. None, unless the host says so.
+    network: RuntimePolicy,
+    memory_files: Mutex<BTreeMap<String, Vec<u8>>>,
+    tables: Mutex<BTreeMap<String, Vec<Map<String, Value>>>>,
+    last_row: AtomicU64,
+    execution_data: Mutex<Map<String, Value>>,
+    minutes_saved: AtomicI64,
+    /// Database connections kept open between tasks.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) connections: std::sync::Arc<crate::database::Pool>,
+}
+
+/// A lock that a panic elsewhere does not spoil: what it guards is only ever replaced whole.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Session {
@@ -44,14 +56,33 @@ impl Session {
         self.allow_commands
     }
 
+    /// Lets the nodes reach the network as `policy` allows: its `allow_network` and
+    /// `allowed_hosts`. Give it the runtime's own policy.
+    #[must_use]
+    pub fn with_network(mut self, policy: RuntimePolicy) -> Self {
+        self.network = policy;
+        self
+    }
+
+    /// Refuses a host the network policy does not allow.
+    pub(crate) fn allow_host(&self, host: &str) -> Result<(), String> {
+        if self.network.host_allowed(host) {
+            Ok(())
+        } else {
+            Err(format!(
+                "the runtime's network policy does not allow connecting to `{host}`"
+            ))
+        }
+    }
+
     /// The minutes the Track Time Saved node has counted.
     pub fn minutes_saved(&self) -> i64 {
-        self.minutes_saved.get()
+        self.minutes_saved.load(Ordering::Relaxed)
     }
 
     /// The custom data the Execution Data node has saved.
     pub fn execution_data(&self) -> Map<String, Value> {
-        self.execution_data.borrow().clone()
+        lock(&self.execution_data).clone()
     }
 
     /// The names of a path inside the files folder. Paths that could leave it are refused, and so
@@ -122,8 +153,7 @@ impl Session {
             }
             return std::fs::read(full).map_err(|error| format!("cannot read `{path}`: {error}"));
         }
-        self.memory_files
-            .borrow()
+        lock(&self.memory_files)
             .get(&name)
             .cloned()
             .ok_or_else(|| format!("there is no file `{path}`"))
@@ -147,7 +177,7 @@ impl Session {
             return std::fs::write(full, data)
                 .map_err(|error| format!("cannot write `{path}`: {error}"));
         }
-        self.memory_files.borrow_mut().insert(name, data);
+        lock(&self.memory_files).insert(name, data);
         Ok(())
     }
 }
@@ -210,12 +240,12 @@ pub(crate) fn data_table(with: &Value, input: &Value, session: &Session) -> Resu
     let filter = object_parameter(with, "filter")?;
     let values = object_parameter(with, "values")?;
     let operation = text_or(with, "operation", "insert");
-    let mut tables = session.tables.borrow_mut();
+    let mut tables = lock(&session.tables);
     let table = tables.entry(name).or_default();
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
     let insert = |table: &mut Vec<Map<String, Value>>, mut row: Map<String, Value>| {
-        session.last_row.set(session.last_row.get() + 1);
-        row.insert("id".to_owned(), json!(session.last_row.get()));
+        let id = session.last_row.fetch_add(1, Ordering::Relaxed) + 1;
+        row.insert("id".to_owned(), json!(id));
         row.insert("createdAt".to_owned(), json!(now));
         row.insert("updatedAt".to_owned(), json!(now));
         table.push(row.clone());
@@ -327,16 +357,14 @@ pub(crate) fn execution_data(
                 "Execution Data: `{key}` is too long (names up to 50 and values up to 512 characters)"
             ));
         }
-        session.execution_data.borrow_mut().insert(key, value);
+        lock(&session.execution_data).insert(key, value);
     }
     Ok(input.clone())
 }
 
 pub(crate) fn time_saved(with: &Value, input: &Value, session: &Session) -> Result<Value, String> {
     let minutes = number(with, "minutes", 0)?.max(0);
-    session
-        .minutes_saved
-        .set(session.minutes_saved.get().saturating_add(minutes));
+    session.minutes_saved.fetch_add(minutes, Ordering::Relaxed);
     Ok(input.clone())
 }
 

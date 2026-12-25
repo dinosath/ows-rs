@@ -152,7 +152,7 @@ impl WorkflowEditor {
         cx.notify();
     }
 
-    fn http_definition(&self, node: &str) -> Option<Value> {
+    pub(crate) fn http_definition(&self, node: &str) -> Option<Value> {
         self.document()["do"]
             .as_array()?
             .iter()

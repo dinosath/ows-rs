@@ -166,6 +166,31 @@ fn core_defaults(name: &str) -> Value {
             json!({"operation": "current", "value": "", "format": "yyyy-MM-dd", "duration": 1, "unit": "days", "endDate": "", "part": "year", "outputFieldName": ""})
         }
         "debugHelper" => json!({"throwError": false, "message": ""}),
+        "mysql" => database_defaults(json!({
+            "host": "localhost", "port": 3306, "database": "", "user": "root", "password": "",
+            "ssl": "disable", "table": ""
+        })),
+        "postgres" => database_defaults(json!({
+            "host": "localhost", "port": 5432, "database": "postgres", "user": "postgres",
+            "password": "", "ssl": "disable", "schema": "public", "table": ""
+        })),
+        "sqlite" => database_defaults(json!({"database": "database.db", "table": ""})),
+        "microsoftSql" => database_defaults(json!({
+            "server": "localhost", "port": 1433, "database": "master", "user": "sa",
+            "password": "", "tls": true, "schema": "dbo", "table": ""
+        })),
+        "oracle" => database_defaults(json!({
+            "connectionString": "localhost:1521/FREEPDB1", "user": "", "password": "",
+            "schema": "", "table": ""
+        })),
+        "redis" => json!({
+            "host": "localhost", "port": 6379, "user": "", "password": "", "database": 0,
+            "operation": "get", "key": "", "propertyName": "propertyName"
+        }),
+        "mongodb" => json!({
+            "host": "localhost", "port": 27017, "database": "", "user": "", "password": "",
+            "operation": "find", "collection": "", "query": "{}"
+        }),
         "editImage" => {
             json!({"operation": "create", "width": 100, "height": 100, "color": "#ffffff", "x": 0, "y": 0, "degrees": 90, "format": "", "property": "file"})
         }
@@ -227,6 +252,15 @@ fn core_defaults(name: &str) -> Value {
         "xml" => json!({"operation": "jsonToXml", "root": "root", "xml": ""}),
         _ => json!({}),
     }
+}
+
+/// A database node's connection, with the settings every one of them starts with.
+fn database_defaults(mut connection: Value) -> Value {
+    connection["operation"] = json!("select");
+    connection["where"] = json!([]);
+    connection["returnAll"] = json!(false);
+    connection["limit"] = json!(50);
+    connection
 }
 
 /// The node's name in the document, unique among `names`: its short name, with a counter when
@@ -2208,7 +2242,7 @@ pub(crate) static NODE_TYPES: &[NodeType] = &[
         id: "n8n-nodes-base.microsoftsql",
         label: "Microsoft SQL",
         group: Group::App,
-        ows: Ows::Function,
+        ows: Ows::Core("microsoftSql"),
     },
     NodeType {
         id: "n8n-nodes-base.microsoftteams",
@@ -2262,7 +2296,7 @@ pub(crate) static NODE_TYPES: &[NodeType] = &[
         id: "n8n-nodes-base.mongodb",
         label: "MongoDB",
         group: Group::App,
-        ows: Ows::Function,
+        ows: Ows::Core("mongodb"),
     },
     NodeType {
         id: "n8n-nodes-base.monicacrm",
@@ -2292,7 +2326,7 @@ pub(crate) static NODE_TYPES: &[NodeType] = &[
         id: "n8n-nodes-base.mysql",
         label: "MySQL",
         group: Group::App,
-        ows: Ows::Function,
+        ows: Ows::Core("mysql"),
     },
     NodeType {
         id: "n8n-nodes-base.n8ntrainingcustomerdatastore",
@@ -2394,7 +2428,7 @@ pub(crate) static NODE_TYPES: &[NodeType] = &[
         id: "n8n-nodes-base.oracledb",
         label: "Oracle Database",
         group: Group::App,
-        ows: Ows::Function,
+        ows: Ows::Core("oracle"),
     },
     NodeType {
         id: "n8n-nodes-base.oura",
@@ -2466,7 +2500,7 @@ pub(crate) static NODE_TYPES: &[NodeType] = &[
         id: "n8n-nodes-base.postgres",
         label: "Postgres",
         group: Group::App,
-        ows: Ows::Function,
+        ows: Ows::Core("postgres"),
     },
     NodeType {
         id: "n8n-nodes-base.posthog",
@@ -2544,7 +2578,7 @@ pub(crate) static NODE_TYPES: &[NodeType] = &[
         id: "n8n-nodes-base.redis",
         label: "Redis",
         group: Group::App,
-        ows: Ows::Function,
+        ows: Ows::Core("redis"),
     },
     NodeType {
         id: "n8n-nodes-base.rocketchat",
@@ -2659,6 +2693,13 @@ pub(crate) static NODE_TYPES: &[NodeType] = &[
         label: "Spotify",
         group: Group::App,
         ows: Ows::Function,
+    },
+    // n8n has no SQLite node of its own; this one works like its Postgres node.
+    NodeType {
+        id: "ows-nodes-base.sqlite",
+        label: "SQLite",
+        group: Group::App,
+        ows: Ows::Core("sqlite"),
     },
     NodeType {
         id: "n8n-nodes-base.stackby",

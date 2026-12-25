@@ -181,12 +181,29 @@ cd playground && trunk serve --open false
 
 The playground's node library offers n8n's core nodes in OWS form: an OWS task where one
 fits (`set`, `switch`, `for`, `wait`, `raise`, `run`, `call: http`, `mcp`, `a2a`), and otherwise
-`call: core.<name>`. The `core.*` functions come from `crates/ows-nodes` and run only in the
-playground, not in `ows-cli`.
+`call: core.<name>`. The `core.*` functions come from `crates/ows-core-nodes` and run in
+`ows run`, in the playground and in any program that embeds the runtime:
+
+```rust
+let session = ows_core_nodes::Session::default()
+    .with_network(policy.clone()) // no network unless the policy allows it
+    .with_files_in("data".into()); // otherwise files stay in memory
+let runtime = ows_core_nodes::register(
+    ows::Runtime::builder().with_policy(policy),
+    std::sync::Arc::new(session),
+    std::sync::Arc::new(ows_core_nodes::host::Headless::default()),
+)
+.build()?;
+```
+
+Pass that runtime to `ows_axum::WorkflowRouterBuilder::from_runtime` to serve the workflows.
+`ows run` needs `--allow-network` for nodes that connect somewhere, `--allow-scripts` for
+Execute Command and SSH, and `--files-dir` to keep files (SQLite databases among them). The
+notes below about environment variables and the web are the playground's.
 
 - **Code** runs JavaScript with no access to files or the page: QuickJS on the desktop, an
   isolated worker in the browser.
-- **FTP, Git, LDAP, Send Email and SSH** need the desktop app.
+- **FTP, Git, LDAP, Send Email, SSH and the database nodes** need the desktop app.
 - **Execute Command and SSH** are off until you start the desktop app with
   `OWS_PLAYGROUND_ALLOW_COMMANDS=1`. Only do that for workflows you trust.
 - **Files** are kept in memory on the web, and on the desktop in
@@ -194,6 +211,121 @@ playground, not in `ows-cli`.
 - Passwords and keys typed into a node's settings are saved as plain text in the workflow.
 - **AI Transform** runs the script in `code` and **Guardrails** applies rule-based checks;
   neither calls a language model.
+
+### Database nodes
+
+OWS has no database task, so these are `core.*` functions modelled on n8n's nodes:
+`core.postgres`, `core.mysql` (also MariaDB), `core.sqlite`, `core.microsoftSql`,
+`core.oracle`, `core.redis` and `core.mongodb`. They need a desktop or server build.
+
+```yaml
+use:
+  secrets: [database]
+do:
+  - adults:
+      call: core.postgres
+      with:
+        credentials: ${ $secrets.database }
+        operation: select
+        table: people
+        where:
+          - { column: age, condition: ">=", value: 18 }
+```
+
+```sh
+export OWS_SECRET_DATABASE='{"host":"localhost","database":"app","user":"app","password":"..."}'
+ows run people.yaml --allow-network
+```
+
+`credentials` is an object of connection settings, or the JSON text of a secret. A setting
+written on the node itself wins. The playground (desktop) reads secrets from the same
+`OWS_SECRET_*` variables.
+
+#### SQL databases
+
+| `operation` | Settings it reads |
+| --- | --- |
+| `select` (default) | `table`, `where`, `combineConditions`, `sort`, `limit` (50) or `returnAll`, `startAfter`, `outputColumns`, `selectDistinct` |
+| `insert` | `table`, the values (below), `skipOnConflict`, `outputColumns` |
+| `update`, `upsert` | `table`, the values and the columns to match on (below), `outputColumns` |
+| `executeQuery` | `query`, `options.queryReplacement` |
+| `deleteTable` | `table`, `deleteCommand` (`truncate`, `delete` or `drop`), `where`, `restartSequences`, `cascade` |
+| `listSchemas`, `listTables`, `listColumns` | `schema`, `table` |
+
+The values to write can be given as `dataMode` with `valuesToSend` and `columnsToMatchOn`, as
+n8n's `columns` mapping (`mappingMode`, `value`, `matchingColumns`), or as its older
+`valuesToSend.values` list. Microsoft SQL also reads that n8n node's `columns` text,
+`updateKey`, `deleteKey` and `delete`; Oracle its `execute` and `params.values`.
+
+A query is written as in n8n:
+
+```yaml
+- user:
+    call: core.postgres
+    with:
+      operation: executeQuery
+      query: SELECT $2:name FROM users WHERE email = $1
+      options:
+        queryReplacement: "={{ $json.email }}, name"
+```
+
+`$1` is a value and `$1:name` a table or column name. A `query` that starts with `=` may hold
+`{{ }}`, which is pasted into the statement, so never put data there: use a parameter. `$json`
+is the current item, and inside `{{ }}` go the same jq expressions as in `${ }`, not
+JavaScript.
+
+- **Items:** as in n8n, the operation runs once for each input item. In `where`,
+  `queryReplacement` and `valuesToSend`, `.` is that item and `$input` the whole input;
+  `$context` and `$secrets` are not available in these three.
+- **Batching:** `queryBatching` is `single` (the default: all items succeed or none),
+  `independently` or `transaction`. `continueOnFail` returns errors as items. MySQL commits
+  `CREATE`, `DROP` and `TRUNCATE` at once, whatever the batching.
+- **Bulk insert:** `useCopy` (PostgreSQL) or `useLoadData` (MySQL, whose server must have
+  `local_infile` on). A `LOAD DATA LOCAL` written into a query is sent nothing.
+- **Connection:** `ssl` (`disable`, `require`, or `allow` to encrypt when offered),
+  `caCertificate`, `clientCertificate`, `clientPrivateKey` (PEM texts),
+  `allowUnauthorizedCerts`, `connectionTimeout`, and `connectionLimit`, the number of idle
+  connections kept between tasks (10).
+- **SSH tunnel:** `sshTunnel: true`, `sshHost`, `sshPort`, `sshUser`, `sshAuthenticateWith`
+  (`password` or `privateKey`), `sshPassword`, `privateKey`, `passphrase`. Set
+  `sshHostFingerprint` (`SHA256:...`): without it any server key is accepted, as in n8n.
+- **Results:** rows as items. PostgreSQL returns `NUMERIC` and `BIGINT` as texts unless
+  `largeNumbersOutput: numbers`; MySQL returns a `BIGINT` as a number when that keeps it
+  exact, and `DECIMAL` as text unless `decimalNumbers`. MySQL and Oracle cannot return written
+  rows. MariaDB returns `JSON` columns as text.
+- **Microsoft SQL and Oracle** have not been tested against a server. Microsoft SQL's
+  `OUTPUT` clause fails on tables with triggers. Oracle needs a build with the
+  `ows-core-nodes/oracle` feature and Oracle's Instant Client on the machine.
+
+#### Redis and MongoDB
+
+`core.redis` has n8n's `delete`, `get`, `incr`, `info`, `keys`, `llen`, `pop`, `publish`,
+`push` and `set` (a list or set is replaced as a whole). `core.mongodb` has `aggregate`,
+`delete`, `find`, `findOneAndReplace`, `findOneAndUpdate`, `insert` and `update`; its search
+index operations are not implemented. Both connect anew for each task.
+
+#### PostgreSQL trigger
+
+`ows listen` runs a workflow for every notification, with the row or payload as its input:
+
+```yaml
+# trigger.yaml: n8n's Postgres Trigger settings
+credentialsSecret: database
+tableName: people # creates a trigger, and drops it on Ctrl-C
+firesOn: INSERT
+```
+
+```sh
+ows listen welcome.yaml --postgres trigger.yaml --allow-network
+```
+
+With `triggerMode: listenTrigger` and a `channelName` it only listens. Programs that embed the
+runtime use `ows_core_nodes::PostgresTrigger`. Notifications sent while nothing listens are
+lost.
+
+The tests against real servers run when `OWS_TEST_POSTGRES`, `OWS_TEST_MYSQL`,
+`OWS_TEST_REDIS`, `OWS_TEST_MONGO` or `OWS_TEST_SSH` is set; see
+`crates/ows-core-nodes/src/database/tests.rs`.
 
 ## Testing
 

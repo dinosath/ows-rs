@@ -105,6 +105,34 @@ fn now_iso() -> String {
     }
 }
 
+/// A workflow of one task that runs `call` with `request`.
+fn listing(call: &str, request: &serde_json::Value) -> String {
+    serde_json::json!({
+        "document": {"dsl": "1.0.3", "namespace": "editor", "name": "listing", "version": "0.1.0"},
+        "do": [{"list": {"call": call, "with": request}}]
+    })
+    .to_string()
+}
+
+/// The names in the rows a listing answered with.
+fn names_of(
+    operation: &str,
+    result: Result<serde_json::Value, String>,
+) -> Result<Vec<String>, String> {
+    let column = match operation {
+        "listSchemas" => "schema_name",
+        "listTables" => "table_name",
+        _ => "column_name",
+    };
+    Ok(result?
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row[column].as_str())
+        .map(str::to_owned)
+        .collect())
+}
+
 impl Playground {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| WorkflowEditor::new(window, cx));
@@ -114,6 +142,7 @@ impl Playground {
             editor.set_validation(validation.clone(), cx);
             editor.set_examples(examples(), cx);
             editor.enable_send(cx);
+            editor.enable_database_lookup(cx);
         });
         let subscription = cx.subscribe_in(
             &editor,
@@ -174,6 +203,18 @@ impl Playground {
                 request,
                 input,
             } => self.send_request(node.clone(), request.clone(), input.clone(), cx),
+            EditorEvent::ListDatabase {
+                node,
+                operation,
+                call,
+                request,
+            } => self.list_database(
+                node.clone(),
+                operation.clone(),
+                call.clone(),
+                request.clone(),
+                cx,
+            ),
             EditorEvent::ListenDatabaseEvent(_) => {
                 self.set_notice(
                     Some("Database events are not connected in this static playground.".to_owned()),
@@ -181,6 +222,29 @@ impl Playground {
                 );
             }
         }
+    }
+
+    /// Runs a database node as a listing, to offer the names it finds.
+    fn list_database(
+        &mut self,
+        node: String,
+        operation: String,
+        call: String,
+        request: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        let asked = self
+            .engine
+            .run(listing(&call, &request), serde_json::Value::Null);
+        cx.spawn(async move |this, cx| {
+            let names = names_of(&operation, asked.await.result);
+            let _ = this.update(cx, |this, cx| {
+                this.editor.update(cx, |editor, cx| {
+                    editor.set_database_names(node, operation, names, cx);
+                });
+            });
+        })
+        .detach();
     }
 
     fn set_validation(&mut self, validation: ValidationState, cx: &mut Context<Self>) {
@@ -853,5 +917,24 @@ mod browser {
             )
         };
         format!("{origin}{}", directory.trim_end_matches('/'))
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_listing_is_a_workflow_and_its_rows_are_names() {
+        let source = listing("core.sqlite", &json!({"operation": "listTables"}));
+        let workflow: serde_json::Value = serde_json::from_str(&source).unwrap();
+        assert_eq!(workflow["do"][0]["list"]["call"], "core.sqlite");
+        let rows = json!([{"table_name": "a"}, {"table_name": "b"}]);
+        assert_eq!(
+            names_of("listTables", Ok(rows)),
+            Ok(vec!["a".to_owned(), "b".to_owned()])
+        );
+        assert!(names_of("listColumns", Err("no".to_owned())).is_err());
     }
 }

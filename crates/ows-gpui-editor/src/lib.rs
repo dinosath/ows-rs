@@ -18,6 +18,7 @@ mod forms;
 mod http;
 mod keyboard;
 mod logs;
+mod lookup;
 mod panels;
 mod param_form;
 mod params;
@@ -113,6 +114,16 @@ pub enum EditorEvent {
     ConfigureInput,
     /// An example was picked from the Examples menu.
     SelectExample(String),
+    /// List the schemas, tables or columns a database node can name, for a host that called
+    /// [`WorkflowEditor::enable_database_lookup`]. `request` is the task's `with` object with
+    /// `operation` set to the listing to run. Answer with
+    /// [`WorkflowEditor::set_database_names`].
+    ListDatabase {
+        node: String,
+        operation: String,
+        call: String,
+        request: serde_json::Value,
+    },
     /// Listen for database row changes on this table.
     ListenDatabaseEvent(String),
     /// Something to read out, for hosts without a screen reader interface of their own.
@@ -272,6 +283,8 @@ pub struct WorkflowEditor {
     pub(crate) examples_open: bool,
     pub(crate) notice: Option<String>,
     pub(crate) notice_dismissed: bool,
+    database_lookup: bool,
+    lookups: lookup::Lookups,
     pub(crate) database_backend: String,
     pub(crate) database_tables: Vec<String>,
     pub(crate) database_listening: bool,
@@ -351,6 +364,8 @@ impl WorkflowEditor {
             form_areas: HashMap::new(),
             drawn_elsewhere: Vec::new(),
             http: http::HttpView::new(window, cx),
+            database_lookup: false,
+            lookups: Default::default(),
             settings_sync: false,
             advanced_open: false,
             focus_search: false,

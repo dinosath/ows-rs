@@ -1,0 +1,88 @@
+[package]
+name = "ows-core-nodes"
+description = "The n8n core nodes as `core.<name>` functions for OWS workflows"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+ows-expressions = { path = "../ows-expressions" }
+ows-core = { path = "../ows-core" }
+ows = { path = "../ows" }
+async-trait = "0.1"
+serde_json = "1"
+base64 = "0.22"
+chrono = "0.4"
+csv = "1"
+flate2 = "1"
+futures-channel = "0.3"
+futures-util = "0.3"
+hmac = "0.13"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+md-5 = "0.11"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+quick-xml = "0.41"
+regex = "1"
+scraper = "0.29"
+sha1 = "0.11"
+sha2 = "0.11"
+uuid = "1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+# Desktop only: these nodes open TCP connections or run programs, which a web page cannot do.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+getrandom = "0.2"
+ldap3 = { version = "0.12", default-features = false, features = ["sync", "tls-rustls-ring"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
+suppaftp = "13"
+rquickjs = "0.14"
+reqwest = { version = "0.12", default-features = false, features = ["charset", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled", "limits"] }
+postgres = "0.19"
+postgres-protocol = "0.6"
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0.12"
+mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "rustls-tls-ring"] }
+russh = { version = "0.67.1", default-features = false, features = [
+    "ring",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+# `tokio-rustls-comp` because `ows-stores` turns Redis's async client on, which needs it.
+redis = { version = "0.27", default-features = false, features = [
+    "tls-rustls",
+    "tls-rustls-insecure",
+    "tls-rustls-webpki-roots",
+    "tokio-rustls-comp",
+] }
+mongodb = { version = "=3.2.5", default-features = false, features = ["compat-3-0-0", "rustls-tls", "sync"] }
+# mongodb 3.2 does not build with newer releases of its own macros.
+mongodb-internal-macros = "=3.2.5"
+tiberius = { version = "0.12", default-features = false, features = ["tds73", "rustls", "chrono"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+oracle = { version = "0.6", optional = true }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+send_wrapper = { version = "0.6", features = ["futures"] }
+getrandom = { version = "0.2", features = ["js"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+
+[dev-dependencies]
+futures-executor = "0.3"
+
+[lints]
+workspace = true
+
+[features]
+oracle = ["dep:oracle"]

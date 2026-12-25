@@ -4,6 +4,16 @@
 
 ### Added
 
+- Database nodes modelled on n8n's: `core.postgres`, `core.mysql`, `core.sqlite`,
+  `core.microsoftSql`, `core.oracle` (behind the `oracle` feature), `core.redis` and
+  `core.mongodb`, with shared credentials, TLS, SSH tunnels, connection reuse, bulk inserts and
+  settings panels in the editor.
+- A PostgreSQL trigger: `ows listen` and `ows_core_nodes::PostgresTrigger`.
+- The `core.*` nodes run in `ows run` (`--files-dir`) and in any runtime through
+  `ows_core_nodes::register`, not only in the playground. The crate `ows-nodes` is now
+  `ows-core-nodes`.
+- The editor can load schema, table and column names, for a host that answers
+  `EditorEvent::ListDatabase`.
 - `ows-axum`: Axum 0.8 integration. Workflows declaring
   `document.metadata.http` become custom routes (flat input mapping,
   `httpResponse` envelopes, RFC 9457 problem responses); a generic `/flow`

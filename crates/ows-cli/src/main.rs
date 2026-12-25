@@ -53,36 +53,20 @@ enum Command {
         /// Save the final workflow output to this file instead of stdout.
         #[arg(long)]
         output: Option<PathBuf>,
-        /// Allow outbound network access (deny-by-default).
-        #[arg(long)]
-        allow_network: bool,
-        /// Allow workflows to read local files through `file://` addresses
-        /// (deny-by-default).
-        #[arg(long)]
-        allow_files: bool,
-        /// Allow shell/script execution for `run` tasks (deny-by-default).
-        #[arg(long)]
-        allow_scripts: bool,
-        /// Allow container execution for `run` tasks via Docker (deny-by-default).
-        #[arg(long)]
-        allow_containers: bool,
-        /// Allow containers to mount host directories (deny-by-default).
-        #[arg(long)]
-        allow_volumes: bool,
-        /// A secret as `NAME=VALUE` (repeatable), exposed as `$secrets`.
-        #[arg(long = "secret", value_name = "NAME=VALUE")]
-        secrets: Vec<String>,
-        /// A catalog as `ENDPOINT=PATH` (repeatable); the file is parsed and
-        /// served for the workflow's `use.catalogs` endpoint.
-        #[arg(long = "catalog", value_name = "ENDPOINT=PATH")]
-        catalogs: Vec<String>,
-        /// Enable the filesystem catalog resolver (for `file://` endpoints).
-        #[arg(long)]
-        catalog_files: bool,
-        /// Where `name:version@default` calls come from: a directory, or the
-        /// URL of a catalog.
-        #[arg(long, value_name = "DIRECTORY|URL")]
-        default_catalog: Option<String>,
+        #[command(flatten)]
+        options: Options,
+    },
+    /// Runs a workflow each time PostgreSQL sends a notification, which is the workflow's
+    /// input, until interrupted.
+    Listen {
+        /// The workflow definition file (YAML or JSON).
+        file: PathBuf,
+        /// The settings of n8n's Postgres Trigger as a YAML/JSON file. `credentialsSecret`
+        /// names a secret holding the connection settings as JSON.
+        #[arg(long, value_name = "FILE")]
+        postgres: PathBuf,
+        #[command(flatten)]
+        options: Options,
     },
     /// Runs the OWS Conformance Test Kit against this runtime.
     Conformance {
@@ -96,6 +80,46 @@ enum Command {
         #[arg(long)]
         include_network: bool,
     },
+}
+
+/// What the runtime of `run` and `listen` may do and is given.
+#[derive(clap::Args)]
+struct Options {
+    /// Allow outbound network access (deny-by-default).
+    #[arg(long)]
+    allow_network: bool,
+    /// Allow workflows to read local files through `file://` addresses
+    /// (deny-by-default).
+    #[arg(long)]
+    allow_files: bool,
+    /// Allow shell/script execution for `run` tasks (deny-by-default).
+    #[arg(long)]
+    allow_scripts: bool,
+    /// Allow container execution for `run` tasks via Docker (deny-by-default).
+    #[arg(long)]
+    allow_containers: bool,
+    /// Allow containers to mount host directories (deny-by-default).
+    #[arg(long)]
+    allow_volumes: bool,
+    /// The folder the `core.*` nodes read and write files in, SQLite databases among
+    /// them. Without it files are kept in memory.
+    #[arg(long, value_name = "DIRECTORY")]
+    files_dir: Option<PathBuf>,
+    /// A secret as `NAME=VALUE` (repeatable), exposed as `$secrets`. A declared secret
+    /// not given here is read from `OWS_SECRET_<NAME>`.
+    #[arg(long = "secret", value_name = "NAME=VALUE")]
+    secrets: Vec<String>,
+    /// A catalog as `ENDPOINT=PATH` (repeatable); the file is parsed and
+    /// served for the workflow's `use.catalogs` endpoint.
+    #[arg(long = "catalog", value_name = "ENDPOINT=PATH")]
+    catalogs: Vec<String>,
+    /// Enable the filesystem catalog resolver (for `file://` endpoints).
+    #[arg(long)]
+    catalog_files: bool,
+    /// Where `name:version@default` calls come from: a directory, or the
+    /// URL of a catalog.
+    #[arg(long, value_name = "DIRECTORY|URL")]
+    default_catalog: Option<String>,
 }
 
 #[tokio::main]
@@ -129,7 +153,13 @@ async fn main() {
                 }
                 std::process::exit(1);
             }
-            let runtime = ows::Runtime::builder().build().expect("runtime build");
+            let runtime = ows_core_nodes::register(
+                ows::Runtime::builder(),
+                Default::default(),
+                std::sync::Arc::new(ows_core_nodes::host::Headless::default()),
+            )
+            .build()
+            .expect("runtime build");
             let compiled = runtime.compile(&def).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 std::process::exit(1);
@@ -154,15 +184,7 @@ async fn main() {
             chapter_from,
             chapter_to,
             output: output_path,
-            allow_network,
-            allow_files,
-            allow_scripts,
-            allow_containers,
-            allow_volumes,
-            secrets,
-            catalogs,
-            catalog_files,
-            default_catalog,
+            options,
         } => {
             init_run_logging();
             let def = ows_dsl::from_file(&file).unwrap_or_else(|e| {
@@ -177,81 +199,7 @@ async fn main() {
                 std::process::exit(1);
             }
 
-            let policy = ows_core::RuntimePolicy {
-                allow_network,
-                allow_file_access: allow_files,
-                ..Default::default()
-            };
-            let mut builder = ows::Runtime::builder().with_policy(policy);
-
-            if allow_scripts || allow_containers || allow_volumes {
-                let mut runner = ows::TokioProcessRunner::new();
-                if allow_scripts {
-                    runner = runner.allow_scripts();
-                }
-                if allow_containers {
-                    runner = runner.allow_containers();
-                }
-                if allow_volumes {
-                    runner = runner.allow_volumes();
-                }
-                builder = builder.with_process(std::sync::Arc::new(runner));
-            }
-
-            let mut secret_map = std::collections::HashMap::new();
-            for spec in &secrets {
-                match spec.split_once('=') {
-                    Some((name, value)) => {
-                        secret_map.insert(name.to_string(), value.to_string());
-                    }
-                    None => {
-                        eprintln!("error: --secret must be NAME=VALUE, got `{spec}`");
-                        std::process::exit(1);
-                    }
-                }
-            }
-            if !secret_map.is_empty() {
-                builder = builder.with_secrets(secret_map);
-            }
-
-            if let Some(location) = default_catalog {
-                let root = if location.contains("://") {
-                    location
-                } else {
-                    let path = std::fs::canonicalize(&location).unwrap_or_else(|e| {
-                        eprintln!("error: --default-catalog `{location}`: {e}");
-                        std::process::exit(1);
-                    });
-                    format!("file://{}", path.display())
-                };
-                builder = builder.with_default_catalog(root);
-            }
-
-            if catalog_files && catalogs.is_empty() {
-                builder = builder
-                    .with_catalog_resolver(std::sync::Arc::new(ows::catalog::FileCatalogResolver));
-            } else if !catalogs.is_empty() {
-                let mut resolver = ows::catalog::StaticCatalogResolver::new();
-                for spec in &catalogs {
-                    let Some((endpoint, path)) = spec.split_once('=') else {
-                        eprintln!("error: --catalog must be ENDPOINT=PATH, got `{spec}`");
-                        std::process::exit(1);
-                    };
-                    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
-                        eprintln!("error: read catalog `{path}`: {e}");
-                        std::process::exit(1);
-                    });
-                    let collection =
-                        ows::catalog::parse_catalog_document(&text).unwrap_or_else(|e| {
-                            eprintln!("error: parse catalog `{path}`: {e}");
-                            std::process::exit(1);
-                        });
-                    resolver.insert(endpoint, collection);
-                }
-                builder = builder.with_catalog_resolver(std::sync::Arc::new(resolver));
-            }
-
-            let runtime = builder.build().expect("runtime build");
+            let runtime = build_runtime(options).0;
             let wf = runtime
                 .register_definition_resolved(&def)
                 .await
@@ -309,6 +257,14 @@ async fn main() {
                 }
             }
         }
+        Command::Listen {
+            file,
+            postgres,
+            options,
+        } => {
+            init_run_logging();
+            listen(file, postgres, options).await;
+        }
         Command::Conformance {
             ctk,
             output,
@@ -329,6 +285,186 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+/// Stops with a message.
+fn fail(message: impl std::fmt::Display) -> ! {
+    eprintln!("error: {message}");
+    std::process::exit(1);
+}
+
+/// The runtime the options describe, with the `core.*` nodes, and what they know of each other.
+fn build_runtime(options: Options) -> (ows::Runtime, Given) {
+    let Options {
+        allow_network,
+        allow_files,
+        allow_scripts,
+        allow_containers,
+        allow_volumes,
+        files_dir,
+        secrets,
+        catalogs,
+        catalog_files,
+        default_catalog,
+    } = options;
+    let policy = ows_core::RuntimePolicy {
+        allow_network,
+        allow_file_access: allow_files,
+        ..Default::default()
+    };
+    // Programs the nodes run (SSH, Execute Command) are allowed with scripts.
+    let mut session = ows_core_nodes::Session::default()
+        .with_network(policy.clone())
+        .allowing_commands(allow_scripts);
+    if let Some(folder) = files_dir {
+        session = session.with_files_in(folder);
+    }
+    let session = std::sync::Arc::new(session);
+    let mut builder = ows_core_nodes::register(
+        ows::Runtime::builder().with_policy(policy),
+        session.clone(),
+        std::sync::Arc::new(ows_core_nodes::host::Headless::interactive()),
+    );
+
+    if allow_scripts || allow_containers || allow_volumes {
+        let mut runner = ows::TokioProcessRunner::new();
+        if allow_scripts {
+            runner = runner.allow_scripts();
+        }
+        if allow_containers {
+            runner = runner.allow_containers();
+        }
+        if allow_volumes {
+            runner = runner.allow_volumes();
+        }
+        builder = builder.with_process(std::sync::Arc::new(runner));
+    }
+
+    let mut secret_map = std::collections::HashMap::new();
+    for spec in &secrets {
+        match spec.split_once('=') {
+            Some((name, value)) => {
+                secret_map.insert(name.to_string(), value.to_string());
+            }
+            None => {
+                eprintln!("error: --secret must be NAME=VALUE, got `{spec}`");
+                std::process::exit(1);
+            }
+        }
+    }
+    let secrets = std::sync::Arc::new(Secrets {
+        given: ows_core::MapSecretResolver::new(secret_map),
+        environment: ows_core::EnvSecretResolver::new(),
+    });
+    builder = builder.with_secret_resolver(secrets.clone());
+
+    if let Some(location) = default_catalog {
+        let root = if location.contains("://") {
+            location
+        } else {
+            let path = std::fs::canonicalize(&location).unwrap_or_else(|e| {
+                eprintln!("error: --default-catalog `{location}`: {e}");
+                std::process::exit(1);
+            });
+            format!("file://{}", path.display())
+        };
+        builder = builder.with_default_catalog(root);
+    }
+
+    if catalog_files && catalogs.is_empty() {
+        builder =
+            builder.with_catalog_resolver(std::sync::Arc::new(ows::catalog::FileCatalogResolver));
+    } else if !catalogs.is_empty() {
+        let mut resolver = ows::catalog::StaticCatalogResolver::new();
+        for spec in &catalogs {
+            let Some((endpoint, path)) = spec.split_once('=') else {
+                eprintln!("error: --catalog must be ENDPOINT=PATH, got `{spec}`");
+                std::process::exit(1);
+            };
+            let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error: read catalog `{path}`: {e}");
+                std::process::exit(1);
+            });
+            let collection = ows::catalog::parse_catalog_document(&text).unwrap_or_else(|e| {
+                eprintln!("error: parse catalog `{path}`: {e}");
+                std::process::exit(1);
+            });
+            resolver.insert(endpoint, collection);
+        }
+        builder = builder.with_catalog_resolver(std::sync::Arc::new(resolver));
+    }
+
+    let runtime = builder.build().expect("runtime build");
+    (runtime, Given { session, secrets })
+}
+
+/// What `listen` needs besides the runtime.
+struct Given {
+    session: std::sync::Arc<ows_core_nodes::Session>,
+    secrets: std::sync::Arc<Secrets>,
+}
+
+async fn listen(file: PathBuf, settings: PathBuf, options: Options) {
+    let def = ows_dsl::from_file(&file).unwrap_or_else(|e| fail(e));
+    let report = ows_dsl::validate(&def);
+    if !report.is_valid() {
+        for issue in &report.issues {
+            eprintln!("validation issue: {:?}", issue);
+        }
+        std::process::exit(1);
+    }
+    let text = std::fs::read_to_string(&settings)
+        .unwrap_or_else(|e| fail(format!("read `{}`: {e}", settings.display())));
+    let mut settings: serde_json::Value = serde_yaml::from_str(&text)
+        .unwrap_or_else(|e| fail(format!("parse the trigger settings: {e}")));
+    let (runtime, given) = build_runtime(options);
+    if let Some(name) = settings["credentialsSecret"].as_str() {
+        let secret = ows_core::SecretResolver::resolve(given.secrets.as_ref(), name)
+            .unwrap_or_else(|| fail(format!("there is no secret `{name}`")));
+        settings["credentials"] = serde_json::Value::String(secret);
+    }
+    let wf = runtime
+        .register_definition_resolved(&def)
+        .await
+        .unwrap_or_else(|e| fail(e));
+    let mut trigger = ows_core_nodes::PostgresTrigger::start(&settings, &given.session)
+        .unwrap_or_else(|e| fail(e));
+    eprintln!("listening; press Ctrl-C to stop");
+    loop {
+        let notification = tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            notification = trigger.next() => notification,
+        };
+        match notification {
+            Some(Ok(payload)) => match runtime.run(wf.clone(), payload).await {
+                Ok(result) => match serde_yaml::to_string(&result) {
+                    Ok(rendered) => print!("---\n{rendered}"),
+                    Err(error) => eprintln!("error: serialize workflow output: {error}"),
+                },
+                // One failed run does not stop the trigger.
+                Err(err) => eprintln!(
+                    "workflow faulted: {}",
+                    serde_json::to_string_pretty(&err.problem).unwrap_or_default()
+                ),
+            },
+            Some(Err(error)) => fail(error),
+            None => break,
+        }
+    }
+}
+
+/// The secrets of `--secret`, then those of the environment.
+struct Secrets {
+    given: ows_core::MapSecretResolver,
+    environment: ows_core::EnvSecretResolver,
+}
+
+impl ows_core::SecretResolver for Secrets {
+    fn resolve(&self, name: &str) -> Option<String> {
+        self.given
+            .resolve(name)
+            .or_else(|| self.environment.resolve(name))
     }
 }
 

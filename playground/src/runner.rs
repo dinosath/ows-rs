@@ -6,17 +6,15 @@ use http::Method;
 use ows::Runtime;
 use ows::catalog::HttpCatalogResolver;
 use ows::observer::{TaskObserver, TaskStart};
-use ows::service::{FunctionInvoker, FunctionRequest};
 use ows_core::{
     EventConsumer, EventMessage, EventPublisher, EventSubscription, ProcessResult, ProcessRunner,
     RuntimePolicy, WorkflowError,
 };
+use ows_core_nodes::{Host, Session};
 use ows_gpui_editor::{ValidationState, WorkflowExecutionStep};
-use ows_nodes::{Host, Session};
 use send_wrapper::SendWrapper;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::rc::Rc;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn validate_ows(source: &str) -> ValidationState {
@@ -75,8 +73,8 @@ pub(crate) fn elapsed_ms(started_at: f64) -> i64 {
 #[derive(Clone)]
 pub(crate) struct Services {
     /// Files, data tables and other state that outlasts a run.
-    pub session: Rc<Session>,
-    pub host: Rc<dyn Host>,
+    pub session: Arc<Session>,
+    pub host: Arc<dyn Host>,
 }
 
 /// How a run ended, and what each of its tasks did.
@@ -184,42 +182,9 @@ impl EventConsumer for PageEvents {
     }
 }
 
-/// One `core.<name>` function.
-struct CoreNode {
-    name: String,
-    // The runtime runs on the thread the services were made on.
-    services: SendWrapper<Services>,
-}
-
-#[async_trait::async_trait]
-impl FunctionInvoker for CoreNode {
-    fn evaluates_own_arguments(&self) -> bool {
-        true
-    }
-
-    async fn invoke(&self, request: FunctionRequest<'_>) -> Result<Value, WorkflowError> {
-        SendWrapper::new(async move {
-            let input = &request.context.input;
-            let variables = request.context.as_variable_map();
-            let with = Value::Object(request.args.into_iter().collect());
-            let with = resolve_parameters(&with, input, &variables)?;
-            ows_nodes::run(
-                &self.name,
-                &with,
-                input,
-                &self.services.session,
-                self.services.host.as_ref(),
-            )
-            .await
-        })
-        .await
-        .map_err(ows::error::runtime_error)
-    }
-}
-
 /// What `run` tasks can do here: JavaScript, `echo`, and on the desktop other programs once the
 /// person running the playground has allowed them.
-struct PageProcesses(SendWrapper<Rc<Session>>);
+struct PageProcesses(SendWrapper<Arc<Session>>);
 
 #[async_trait::async_trait]
 impl ProcessRunner for PageProcesses {
@@ -238,10 +203,15 @@ impl ProcessRunner for PageProcesses {
         }
         let arguments = json!(arguments);
         let environment = json!(environment);
-        SendWrapper::new(ows_nodes::run_code(code, input, &arguments, &environment))
-            .await
-            .map(Some)
-            .map_err(ows::error::runtime_error)
+        SendWrapper::new(ows_core_nodes::run_code(
+            code,
+            input,
+            &arguments,
+            &environment,
+        ))
+        .await
+        .map(Some)
+        .map_err(ows::error::runtime_error)
     }
 
     async fn run_script(
@@ -300,7 +270,7 @@ async fn run_program(
     command: &str,
     arguments: &[String],
 ) -> Result<ProcessResult, String> {
-    let output = ows_nodes::run_command(command, arguments, session).await?;
+    let output = ows_core_nodes::run_command(command, arguments, session).await?;
     Ok(ProcessResult {
         code: Some(output.code),
         stdout: Some(output.stdout),
@@ -326,24 +296,6 @@ fn policy() -> RuntimePolicy {
         // An imported workflow must not read the files of the person trying it.
         allow_file_access: false,
         ..RuntimePolicy::default()
-    }
-}
-
-/// The `core.<name>` functions a definition calls.
-fn core_calls(value: &Value, names: &mut BTreeSet<String>) {
-    match value {
-        Value::Object(fields) => {
-            for (key, value) in fields {
-                match value.as_str() {
-                    Some(name) if key == "call" && name.starts_with("core.") => {
-                        names.insert(name.to_owned());
-                    }
-                    _ => core_calls(value, names),
-                }
-            }
-        }
-        Value::Array(items) => items.iter().for_each(|item| core_calls(item, names)),
-        _ => {}
     }
 }
 
@@ -384,13 +336,6 @@ async fn run_workflow(
         .filter_map(|(_, _, source)| ows_dsl::from_bytes(source.as_bytes()).ok())
         .collect();
 
-    let mut calls = BTreeSet::new();
-    for workflow in others.iter().chain([&definition]) {
-        core_calls(
-            &serde_json::to_value(workflow).unwrap_or_default(),
-            &mut calls,
-        );
-    }
     let events = Arc::new(PageEvents::default());
     let mut builder = Runtime::builder()
         .with_policy(policy())
@@ -400,12 +345,11 @@ async fn run_workflow(
         ))))
         .with_catalog_resolver(Arc::new(HttpCatalogResolver::new()))
         .with_task_observer(trace.clone());
-    for name in calls {
-        let node = CoreNode {
-            name: name.clone(),
-            services: SendWrapper::new(services.clone()),
-        };
-        builder = builder.register_function(&name, Arc::new(node));
+    builder = ows_core_nodes::register(builder, services.session.clone(), services.host.clone());
+    // Secrets come from the environment, where the person running the playground put them.
+    #[cfg(not(target_family = "wasm"))]
+    {
+        builder = builder.with_secret_resolver(Arc::new(ows_core::EnvSecretResolver::new()));
     }
     let runtime = builder.build().map_err(|error| describe(&error, None))?;
 
@@ -442,55 +386,7 @@ struct PreparedRequest {
     body: Option<String>,
 }
 
-/// The parameters of a node function, with expressions evaluated except where the parameter is
-/// code or a condition of the node's own.
-fn resolve_parameters(
-    with: &Value,
-    input: &Value,
-    variables: &Map<String, Value>,
-) -> Result<Value, String> {
-    let Value::Object(fields) = with else {
-        return resolve_value(with, input, variables);
-    };
-    let mut resolved = Map::new();
-    for (key, value) in fields {
-        let value = if ows_nodes::is_raw_parameter(key) {
-            value.clone()
-        } else {
-            resolve_value(value, input, variables)?
-        };
-        resolved.insert(key.clone(), value);
-    }
-    Ok(Value::Object(resolved))
-}
-
-fn resolve_value(
-    value: &Value,
-    input: &Value,
-    variables: &Map<String, Value>,
-) -> Result<Value, String> {
-    match value {
-        Value::String(source)
-            if source.trim_start().starts_with("${") && source.trim_end().ends_with('}') =>
-        {
-            evaluate_expression(source, input, variables)
-        }
-        Value::Array(values) => values
-            .iter()
-            .map(|value| resolve_value(value, input, variables))
-            .collect::<Result<Vec<_>, _>>()
-            .map(Value::Array),
-        Value::Object(fields) => fields
-            .iter()
-            .map(|(key, value)| {
-                resolve_value(value, input, variables).map(|value| (key.clone(), value))
-            })
-            .collect::<Result<Map<String, Value>, _>>()
-            .map(Value::Object),
-        _ => Ok(value.clone()),
-    }
-}
-
+#[cfg(test)]
 fn evaluate_expression(
     source: &str,
     input: &Value,
@@ -715,8 +611,8 @@ impl Engine {
             };
             tokio::task::LocalSet::new().block_on(&runtime, async move {
                 let services = Services {
-                    session: Rc::new(crate::host::session()),
-                    host: Rc::new(host),
+                    session: Arc::new(crate::host::session()),
+                    host: Arc::new(host),
                 };
                 while let Some(job) = queue.recv().await {
                     let services = services.clone();
@@ -780,8 +676,8 @@ impl Engine {
     pub(crate) fn new(host: crate::host::PlaygroundHost) -> Self {
         Self {
             services: Services {
-                session: Rc::new(crate::host::session()),
-                host: Rc::new(host),
+                session: Arc::new(crate::host::session()),
+                host: Arc::new(host),
             },
         }
     }
@@ -869,7 +765,7 @@ pub(crate) async fn send_request(
     body: Option<String>,
 ) -> Result<HttpResponse, String> {
     let endpoint = endpoint.to_owned();
-    ows_nodes::blocking(move || {
+    ows_core_nodes::blocking(move || {
         let mut request =
             ureq::request(method.as_str(), &endpoint).timeout(std::time::Duration::from_secs(60));
         for (key, value) in &headers {
@@ -939,21 +835,17 @@ pub async fn fetch_text(url: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::examples::STARTER_WORKFLOW;
-    use futures_util::future::LocalBoxFuture;
-    use ows_nodes::Question;
+    use ows_core_nodes::{HostFuture, Question};
 
     /// Answers every question with the field's default, or a stand-in when it has none.
     struct TestHost;
 
     impl Host for TestHost {
-        fn http_get(&self, url: String) -> LocalBoxFuture<'_, Result<String, String>> {
+        fn http_get(&self, url: String) -> HostFuture<'_, Result<String, String>> {
             Box::pin(async move { Err(format!("no network in tests: {url}")) })
         }
 
-        fn ask(
-            &self,
-            question: Question,
-        ) -> LocalBoxFuture<'_, Result<Map<String, Value>, String>> {
+        fn ask(&self, question: Question) -> HostFuture<'_, Result<Map<String, Value>, String>> {
             Box::pin(async move {
                 Ok(question
                     .fields
@@ -980,20 +872,24 @@ mod tests {
         tokio::task::LocalSet::new().block_on(&runtime, future)
     }
 
-    fn outcome(session: &Rc<Session>, source: &str, input: Value) -> Outcome {
+    fn network_session() -> Session {
+        Session::default().with_network(policy())
+    }
+
+    fn outcome(session: &Arc<Session>, source: &str, input: Value) -> Outcome {
         let services = Services {
             session: session.clone(),
-            host: Rc::new(TestHost),
+            host: Arc::new(TestHost),
         };
         block_on(run_client_workflow(source, input, services))
     }
 
-    fn run_in(session: &Rc<Session>, source: &str, input: Value) -> Result<Value, String> {
+    fn run_in(session: &Arc<Session>, source: &str, input: Value) -> Result<Value, String> {
         outcome(session, source, input).result
     }
 
     fn run(source: &str, input: Value) -> Result<Value, String> {
-        run_in(&Rc::default(), source, input)
+        run_in(&Arc::new(network_session()), source, input)
     }
 
     /// What a core node's workflow must do, with its default settings and the sample input.
@@ -1073,7 +969,7 @@ mod tests {
                 validate_ows(&source).valid,
                 "{label} is not valid OWS: {source}"
             );
-            let session = Rc::new(Session::default().with_files_in(folder.clone()));
+            let session = Arc::new(network_session().with_files_in(folder.clone()));
             let result = run_in(&session, &source, input.clone());
             let problem = match (expectation(label, &input), result) {
                 (Expect::Output(expected), Ok(output)) if output == expected => None,
@@ -1099,6 +995,36 @@ mod tests {
             failures.is_empty(),
             "core nodes that do not behave:\n{}",
             failures.join("\n")
+        );
+    }
+
+    /// Expressions in a database node's rows and parameters are evaluated for each item.
+    #[test]
+    fn the_sqlite_node_writes_and_reads_the_items_of_the_workflow() {
+        let folder = std::env::temp_dir().join(format!("ows-sqlite-node-{}", std::process::id()));
+        let session = Arc::new(network_session().with_files_in(folder.clone()));
+        let task = |with: Value| json!({"call": "core.sqlite", "with": with});
+        let source = json!({
+            "document": {"dsl": "1.0.3", "namespace": "test", "name": "db", "version": "0.1.0"},
+            "do": [
+                {"create": task(json!({"operation": "executeQuery",
+                    "query": "CREATE TABLE people (name TEXT PRIMARY KEY, n INTEGER)"}))},
+                {"rows": {"set": "${ [{name: \"a\"}, {name: \"b\"}] }"}},
+                {"write": task(json!({"operation": "upsert", "table": "people",
+                    "columnsToMatchOn": ["name"], "dataMode": "defineBelow",
+                    "valuesToSend": {"name": "${ .name }", "n": 7}}))},
+                {"read": task(json!({"operation": "executeQuery",
+                    "query": "SELECT n FROM people WHERE name = $1",
+                    "options": {"queryReplacement": "={{ $json.name }}"}}))},
+                {"find": task(json!({"operation": "select", "table": "people",
+                    "where": [{"column": "n", "value": "${ .n }"}], "limit": 1}))}
+            ]
+        });
+        let result = run_in(&session, &source.to_string(), json!({}));
+        let _ = std::fs::remove_dir_all(folder);
+        assert_eq!(
+            result,
+            Ok(json!([{"name": "a", "n": 7}, {"name": "a", "n": 7}]))
         );
     }
 
@@ -1131,7 +1057,7 @@ mod tests {
 
     #[test]
     fn tables_and_files_outlast_a_run() {
-        let session = Rc::new(Session::default());
+        let session = Arc::new(network_session());
         let workflow = |task: Value| {
             json!({"document": {"dsl": "1.0.3", "namespace": "test", "name": "state", "version": "0.1.0"}, "do": [task]})
                 .to_string()
@@ -1317,7 +1243,7 @@ mod tests {
             ]
         })
         .to_string();
-        let outcome = outcome(&Rc::default(), &source, json!({}));
+        let outcome = outcome(&Arc::new(network_session()), &source, json!({}));
         assert_eq!(outcome.result, Err("fail: No".to_owned()));
         let steps: Vec<_> = outcome
             .steps

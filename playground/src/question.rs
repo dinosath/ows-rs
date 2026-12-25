@@ -10,7 +10,7 @@ use gpui_kit::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, SharedString, Styled as _,
     Window, div,
 };
-use ows_nodes::{Field, FieldKind, Question};
+use ows_core_nodes::{Field, FieldKind, Question};
 use serde_json::{Map, Value, json};
 
 /// One field of the question and what has been entered in it.

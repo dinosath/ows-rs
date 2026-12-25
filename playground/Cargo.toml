@@ -20,7 +20,7 @@ gpui-kit = { version = "1", default-features = false, features = ["gpui-pre", "c
 ows-gpui-editor = { path = "../crates/ows-gpui-editor" }
 ows-dsl = { path = "../crates/ows-dsl" }
 ows-expressions = { path = "../crates/ows-expressions" }
-ows-nodes = { path = "../crates/ows-nodes" }
+ows-core-nodes = { path = "../crates/ows-core-nodes" }
 ows-core = { path = "../crates/ows-core" }
 ows = { path = "../crates/ows" }
 async-trait = "0.1"

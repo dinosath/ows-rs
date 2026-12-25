@@ -4,7 +4,7 @@
 //! milliseconds.
 
 use super::tls;
-use super::{Connection, Files, Ran, Statement, large_number, port};
+use super::{Connection, Files, Output, Ran, Statement, large_number, port};
 use crate::util::*;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
@@ -18,6 +18,8 @@ pub(super) struct MsSql {
     client: Client<Compat<TcpStream>>,
     request_timeout: Duration,
     numbers: bool,
+    /// Whether a query of the user's ran, which may have changed the session.
+    changed: bool,
 }
 
 fn message(error: tiberius::error::Error) -> String {
@@ -92,35 +94,43 @@ pub(super) fn connect(with: &Value, tunnel: Option<u16>) -> Result<MsSql, String
         client,
         request_timeout: milliseconds(with, "requestTimeout", 15_000)?,
         numbers: text(with, "largeNumbersOutput") == "numbers",
+        changed: false,
     })
 }
 
 impl Connection for MsSql {
     fn run(&mut self, statement: &Statement, _: bool) -> Result<Ran, String> {
+        self.changed |= statement.output == Output::Query;
         let Self {
             runtime,
             client,
             request_timeout,
             numbers,
+            ..
         } = self;
         runtime.block_on(async {
             tokio::time::timeout(*request_timeout, async {
-                let mut query = Query::new(statement.sql.as_str());
-                for value in &statement.params {
-                    match value {
-                        Value::Null => query.bind(Option::<String>::None),
-                        Value::Bool(flag) => query.bind(*flag),
-                        Value::Number(number) => match number.as_i64() {
-                            Some(whole) => query.bind(whole),
-                            None => query.bind(number.as_f64()),
-                        },
-                        Value::String(text) => query.bind(text.clone()),
-                        other => query.bind(other.to_string()),
+                // Without values the statement is a batch of its own: statements such as
+                // `CREATE VIEW` are refused inside the procedure that binds values.
+                let stream = if statement.params.is_empty() {
+                    client.simple_query(statement.sql.as_str()).await
+                } else {
+                    let mut query = Query::new(statement.sql.as_str());
+                    for value in &statement.params {
+                        match value {
+                            Value::Null => query.bind(Option::<String>::None),
+                            Value::Bool(flag) => query.bind(*flag),
+                            Value::Number(number) => match number.as_i64() {
+                                Some(whole) => query.bind(whole),
+                                None => query.bind(number.as_f64()),
+                            },
+                            Value::String(text) => query.bind(text.clone()),
+                            other => query.bind(other.to_string()),
+                        }
                     }
-                }
-                let sets = query
-                    .query(client)
-                    .await
+                    query.query(client).await
+                };
+                let sets = stream
                     .map_err(message)?
                     .into_results()
                     .await
@@ -146,6 +156,28 @@ impl Connection for MsSql {
             .await
             .unwrap_or_else(|_| Err("the request timed out".to_owned()))
         })
+    }
+
+    fn alive(&mut self) -> bool {
+        let Self {
+            runtime,
+            client,
+            request_timeout,
+            ..
+        } = self;
+        runtime.block_on(async {
+            let asked = async { client.simple_query("SELECT 1").await?.into_results().await };
+            matches!(
+                tokio::time::timeout(*request_timeout, asked).await,
+                Ok(Ok(_))
+            )
+        })
+    }
+
+    /// The driver cannot reset a session, so one that ran a query of the user's, which may have
+    /// set options or changed databases, is not kept.
+    fn reset(&mut self) -> bool {
+        !self.changed && self.control("ROLLBACK").is_ok()
     }
 
     fn control(&mut self, sql: &str) -> Result<(), String> {

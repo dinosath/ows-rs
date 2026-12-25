@@ -6,8 +6,8 @@
 
 - Database nodes modelled on n8n's: `core.postgres`, `core.mysql`, `core.sqlite`,
   `core.microsoftSql`, `core.oracle` (behind the `oracle` feature), `core.redis` and
-  `core.mongodb`, with shared credentials, TLS, SSH tunnels, connection reuse, bulk inserts and
-  settings panels in the editor.
+  `core.mongodb` (search indexes included), with shared credentials, TLS, SSH tunnels,
+  connection reuse, bulk inserts and settings panels in the editor.
 - A PostgreSQL trigger: `ows listen` and `ows_core_nodes::PostgresTrigger`.
 - The `core.*` nodes run in `ows run` (`--files-dir`) and in any runtime through
   `ows_core_nodes::register`, not only in the playground. The crate `ows-nodes` is now

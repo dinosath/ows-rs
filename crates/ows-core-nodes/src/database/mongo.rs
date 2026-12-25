@@ -6,13 +6,22 @@
 //! A `query` may use extended JSON (`{"$oid": ...}`, `{"$date": ...}`), and a top level `_id`
 //! written as a text is an id, as in n8n.
 
-use super::{Files, Scope, flag, items_of, port, timeout, tls};
+use super::{Files, Pool, Scope, flag, items_of, port, timeout, tls};
 use crate::util::*;
 use mongodb::bson::oid::ObjectId;
 use mongodb::bson::{Bson, Document};
 use mongodb::options::{ClientOptions, Credential, ServerAddress, Tls, TlsOptions};
 use mongodb::sync::{Client, Collection};
+use mongodb::{SearchIndexModel, SearchIndexType};
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
+
+/// A client, with the certificate files that last as long as it does.
+#[derive(Clone)]
+pub(super) struct Open {
+    client: Client,
+    _files: Arc<Files>,
+}
 
 /// The hosts the settings connect to, for the network policy.
 pub(super) fn hosts(with: &Value) -> Vec<String> {
@@ -50,7 +59,7 @@ fn message(error: mongodb::error::Error) -> String {
     }
 }
 
-fn connect(with: &Value) -> Result<(Client, Files), String> {
+fn connect(with: &Value) -> Result<Open, String> {
     let files = Files::new()?;
     let mut options = if uses_string(with) {
         ClientOptions::parse(required(with, "connectionString", "MongoDB")?.trim())
@@ -90,13 +99,32 @@ fn connect(with: &Value) -> Result<(Client, Files), String> {
     options.connect_timeout = Some(timeout(with)?);
     options.server_selection_timeout = Some(timeout(with)?);
     let client = Client::with_options(options).map_err(message)?;
-    Ok((client, files))
+    Ok(Open {
+        client,
+        _files: Arc::new(files),
+    })
 }
 
-pub(super) fn run(with: &Value, input: &Value) -> Result<Value, String> {
+pub(super) fn run(
+    with: &Value,
+    input: &Value,
+    pool: &Pool,
+    key: String,
+    most: usize,
+) -> Result<Value, String> {
     let operation = text_or(with, "operation", "find");
-    // The certificate files last as long as the client that reads them.
-    let (client, _files) = connect(with)?;
+    let kept = crate::state::lock(&pool.mongo).get(&key).cloned();
+    let open = match kept {
+        Some(open) => open,
+        None => {
+            let open = connect(with)?;
+            if most > 0 {
+                crate::state::lock(&pool.mongo).insert(key, open.clone());
+            }
+            open
+        }
+    };
+    let client = &open.client;
     let database = match text(with, "database").trim() {
         "" => client
             .default_database()
@@ -122,7 +150,9 @@ pub(super) fn run(with: &Value, input: &Value) -> Result<Value, String> {
             Err(error) => return Err(error),
         }
     }
-    client.shutdown().run();
+    if most == 0 {
+        open.client.clone().shutdown().run();
+    }
     Ok(Value::Array(answers))
 }
 
@@ -233,11 +263,131 @@ fn one(
             }
             vec![Value::Object(item)]
         }
+        "listSearchIndexes" => {
+            let mut list = collection.list_search_indexes();
+            if let Some(name) = index_name(with, scope)? {
+                list = list.name(name);
+            }
+            documents(list.run().map_err(message)?)?
+        }
+        "createSearchIndex" => {
+            let name = required_index_name(with, scope)?;
+            let kind = match scope.resolve(&with["indexType"])? {
+                Value::Null => SearchIndexType::VectorSearch,
+                Value::String(kind) if kind == "vectorSearch" => SearchIndexType::VectorSearch,
+                Value::String(kind) if kind == "search" => SearchIndexType::Search,
+                _ => return Err("`indexType` must be `vectorSearch` or `search`".to_owned()),
+            };
+            let model = SearchIndexModel::builder()
+                .name(name.clone())
+                .definition(index_definition(with, scope)?)
+                .index_type(kind)
+                .build();
+            collection
+                .create_search_index(model)
+                .run()
+                .map_err(message)?;
+            vec![json!({ "indexName": name })]
+        }
+        "updateSearchIndex" => {
+            let name = required_index_name(with, scope)?;
+            collection
+                .update_search_index(name.clone(), index_definition(with, scope)?)
+                .run()
+                .map_err(message)?;
+            vec![json!({ name: true })]
+        }
+        "dropSearchIndex" => {
+            let name = required_index_name(with, scope)?;
+            collection
+                .drop_search_index(name.clone())
+                .run()
+                .map_err(message)?;
+            vec![json!({ name: true })]
+        }
         other => {
             return Err(format!(
-                "there is no operation `{other}`; use aggregate, delete, find, findOneAndReplace, findOneAndUpdate, insert or update"
+                "there is no operation `{other}`; use aggregate, delete, find, findOneAndReplace, findOneAndUpdate, insert, update, createSearchIndex, dropSearchIndex, listSearchIndexes or updateSearchIndex"
             ));
         }
+    })
+}
+
+/// The search index the node names, which n8n calls `indexNameRequired` where it must be there.
+fn index_name(with: &Value, scope: &Scope) -> Result<Option<String>, String> {
+    let given = if with["indexNameRequired"].is_null() {
+        &with["indexName"]
+    } else {
+        &with["indexNameRequired"]
+    };
+    Ok(match scope.resolve(given)? {
+        Value::String(name) if !name.is_empty() => Some(name),
+        _ => None,
+    })
+}
+
+fn required_index_name(with: &Value, scope: &Scope) -> Result<String, String> {
+    index_name(with, scope)?.ok_or("the node needs a value in `indexName`".to_owned())
+}
+
+/// `indexDefinition`, with `$1`, `$2`... replaced by the `indexDefinitionParameters` wherever
+/// one of them is a whole name or value.
+fn index_definition(with: &Value, scope: &Scope) -> Result<Document, String> {
+    let parsed = |key: &str, empty: Value| -> Result<Value, String> {
+        match scope.resolve(&with[key])? {
+            Value::Null => Ok(empty),
+            Value::String(text) if text.trim().is_empty() => Ok(empty),
+            Value::String(text) => serde_json::from_str(&text)
+                .map_err(|error| format!("`{key}` is not valid JSON: {error}")),
+            other => Ok(other),
+        }
+    };
+    let Value::Array(parameters) = parsed("indexDefinitionParameters", json!([]))? else {
+        return Err("`indexDefinitionParameters` must be a list".to_owned());
+    };
+    let definition = parsed("indexDefinition", Value::Null)?;
+    if definition.is_null() {
+        return Err("the node needs a value in `indexDefinition`".to_owned());
+    }
+    document(substituted(definition, &parameters)?)
+}
+
+pub(super) fn substituted(value: Value, parameters: &[Value]) -> Result<Value, String> {
+    let parameter = |text: &str| -> Result<Option<Value>, String> {
+        let Some(number) = text
+            .strip_prefix('$')
+            .and_then(|digits| digits.parse::<usize>().ok())
+        else {
+            return Ok(None);
+        };
+        number
+            .checked_sub(1)
+            .and_then(|index| parameters.get(index))
+            .cloned()
+            .map(Some)
+            .ok_or(format!("there is no parameter `{text}`"))
+    };
+    Ok(match value {
+        Value::String(text) => parameter(&text)?.unwrap_or(Value::String(text)),
+        Value::Array(values) => Value::Array(
+            values
+                .into_iter()
+                .map(|value| substituted(value, parameters))
+                .collect::<Result<_, _>>()?,
+        ),
+        Value::Object(fields) => {
+            let mut replaced = Map::new();
+            for (name, value) in fields {
+                let name = match parameter(&name)? {
+                    Some(Value::String(name)) => name,
+                    Some(_) => return Err(format!("`{name}` stands for a name, so must be text")),
+                    None => name,
+                };
+                replaced.insert(name, substituted(value, parameters)?);
+            }
+            Value::Object(replaced)
+        }
+        other => other,
     })
 }
 

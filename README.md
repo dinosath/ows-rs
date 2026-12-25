@@ -287,22 +287,26 @@ JavaScript.
   `allowUnauthorizedCerts`, `connectionTimeout`, and `connectionLimit`, the number of idle
   connections kept between tasks (10).
 - **SSH tunnel:** `sshTunnel: true`, `sshHost`, `sshPort`, `sshUser`, `sshAuthenticateWith`
-  (`password` or `privateKey`), `sshPassword`, `privateKey`, `passphrase`. Set
+  (`password` or `privateKey`), `sshPassword`, `privateKey`, `passphrase`. Oracle needs
+  `host`, `port` and `database` rather than a `connectionString` to use it. Set
   `sshHostFingerprint` (`SHA256:...`): without it any server key is accepted, as in n8n.
 - **Results:** rows as items. PostgreSQL returns `NUMERIC` and `BIGINT` as texts unless
   `largeNumbersOutput: numbers`; MySQL returns a `BIGINT` as a number when that keeps it
   exact, and `DECIMAL` as text unless `decimalNumbers`. MySQL and Oracle cannot return written
   rows. MariaDB returns `JSON` columns as text.
-- **Microsoft SQL and Oracle** have not been tested against a server. Microsoft SQL's
-  `OUTPUT` clause fails on tables with triggers. Oracle needs a build with the
+- **Microsoft SQL and Oracle:** Microsoft SQL's `OUTPUT` clause fails on tables with
+  triggers, and a connection that ran `executeQuery` is not reused, since the driver cannot
+  reset it. Oracle has not been tested against a server, and needs a build with the
   `ows-core-nodes/oracle` feature and Oracle's Instant Client on the machine.
 
 #### Redis and MongoDB
 
 `core.redis` has n8n's `delete`, `get`, `incr`, `info`, `keys`, `llen`, `pop`, `publish`,
 `push` and `set` (a list or set is replaced as a whole). `core.mongodb` has `aggregate`,
-`delete`, `find`, `findOneAndReplace`, `findOneAndUpdate`, `insert` and `update`; its search
-index operations are not implemented. Both connect anew for each task.
+`delete`, `find`, `findOneAndReplace`, `findOneAndUpdate`, `insert` and `update`, and n8n's
+search index operations `createSearchIndex`, `updateSearchIndex`, `dropSearchIndex` and
+`listSearchIndexes`, which need a server with Atlas Search (`indexName`, `indexType`,
+`indexDefinition`, `indexDefinitionParameters`). Both reuse connections between tasks.
 
 #### PostgreSQL trigger
 
@@ -324,7 +328,8 @@ runtime use `ows_core_nodes::PostgresTrigger`. Notifications sent while nothing 
 lost.
 
 The tests against real servers run when `OWS_TEST_POSTGRES`, `OWS_TEST_MYSQL`,
-`OWS_TEST_REDIS`, `OWS_TEST_MONGO` or `OWS_TEST_SSH` is set; see
+`OWS_TEST_MSSQL`, `OWS_TEST_REDIS`, `OWS_TEST_MONGO`, `OWS_TEST_MONGO_SEARCH` or
+`OWS_TEST_SSH` is set; see
 `crates/ows-core-nodes/src/database/tests.rs`.
 
 ## Testing

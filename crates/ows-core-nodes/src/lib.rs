@@ -98,7 +98,17 @@ pub fn is_raw_parameter(name: &str, key: &str) -> bool {
         ),
         "core.mongodb" => matches!(
             key,
-            "collection" | "query" | "fields" | "updateKey" | "upsert" | "options"
+            "collection"
+                | "query"
+                | "fields"
+                | "updateKey"
+                | "upsert"
+                | "options"
+                | "indexName"
+                | "indexNameRequired"
+                | "indexType"
+                | "indexDefinition"
+                | "indexDefinitionParameters"
         ),
         _ => {
             matches!(

@@ -2,7 +2,7 @@
 //! (`host:port/service`). Built with the `oracle` feature; running it needs Oracle's Instant
 //! Client on the machine.
 
-use super::{Connection, Ran, Statement, large_number};
+use super::{Connection, Output, Ran, Statement, large_number};
 use crate::util::*;
 use ::oracle::sql_type::{OracleType, ToSql};
 use serde_json::{Map, Value, json};
@@ -10,28 +10,47 @@ use serde_json::{Map, Value, json};
 pub(super) struct Oracle {
     connection: ::oracle::Connection,
     numbers: bool,
+    /// Whether a query of the user's ran, which may have changed the session.
+    changed: bool,
 }
 
 fn message(error: ::oracle::Error) -> String {
     error.to_string()
 }
 
-pub(super) fn connect(with: &Value) -> Result<Oracle, String> {
-    let address = match text(with, "connectionString") {
-        "" => format!(
-            "//{}:{}/{}",
+/// Where to connect: `connectionString`, or `host`, `port` and the service in `database`. A
+/// tunnel leads to the host and port, so it cannot be told where to go by a connection string.
+fn address(with: &Value, tunnel: Option<u16>) -> Result<String, String> {
+    let given = text(with, "connectionString");
+    let service = text_or(with, "database", "FREEPDB1");
+    Ok(match tunnel {
+        Some(_) if !given.is_empty() => {
+            return Err(
+                "through an SSH tunnel give `host`, `port` and `database`, not `connectionString`"
+                    .to_owned(),
+            );
+        }
+        Some(local) => format!("//127.0.0.1:{local}/{service}"),
+        None if !given.is_empty() => given.to_owned(),
+        None => format!(
+            "//{}:{}/{service}",
             text_or(with, "host", "localhost"),
-            super::port(with, "port", 1521)?,
-            text_or(with, "database", "FREEPDB1")
+            super::port(with, "port", 1521)?
         ),
-        given => given.to_owned(),
-    };
-    let connection =
-        ::oracle::Connection::connect(text(with, "user"), text(with, "password"), address)
-            .map_err(message)?;
+    })
+}
+
+pub(super) fn connect(with: &Value, tunnel: Option<u16>) -> Result<Oracle, String> {
+    let connection = ::oracle::Connection::connect(
+        text(with, "user"),
+        text(with, "password"),
+        address(with, tunnel)?,
+    )
+    .map_err(message)?;
     Ok(Oracle {
         connection,
         numbers: text(with, "largeNumbersOutput") == "numbers",
+        changed: false,
     })
 }
 
@@ -51,6 +70,7 @@ fn bound(value: &Value) -> Box<dyn ToSql> {
 
 impl Connection for Oracle {
     fn run(&mut self, statement: &Statement, in_transaction: bool) -> Result<Ran, String> {
+        self.changed |= statement.output == Output::Query;
         let mut prepared = self
             .connection
             .statement(&statement.sql)
@@ -104,6 +124,15 @@ impl Connection for Oracle {
         Ok(ran)
     }
 
+    fn alive(&mut self) -> bool {
+        self.connection.ping().is_ok()
+    }
+
+    /// A session that ran a query of the user's, which may have altered it, is not kept.
+    fn reset(&mut self) -> bool {
+        !self.changed && self.connection.rollback().is_ok()
+    }
+
     fn control(&mut self, sql: &str) -> Result<(), String> {
         match sql {
             // A transaction starts by itself.
@@ -122,5 +151,20 @@ fn number_value(text: &str, numbers: bool) -> Value {
             Ok(number) if text.len() <= 15 && number.is_finite() => json!(number),
             _ => large_number(text, numbers),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tunnel_replaces_the_host_and_port() {
+        let with = json!({"host": "db", "database": "XE"});
+        assert_eq!(address(&with, None).unwrap(), "//db:1521/XE");
+        assert_eq!(address(&with, Some(4000)).unwrap(), "//127.0.0.1:4000/XE");
+        let named = json!({"connectionString": "tns_name"});
+        assert_eq!(address(&named, None).unwrap(), "tns_name");
+        assert!(address(&named, Some(4000)).is_err());
     }
 }

@@ -3,14 +3,25 @@
 //! `password`, `database`, `ssl`, `disableTlsVerification`), and `caCertificate`,
 //! `clientCertificate` and `clientPrivateKey` for a private certificate authority.
 
-use super::{Scope, flag, items_of, port, timeout, tls};
+use super::{Kept, Pool, Scope, flag, items_of, port, timeout, tls};
 use crate::util::*;
 use ::redis::{
     Client, Commands as _, ConnectionAddr, ConnectionInfo, RedisConnectionInfo, TlsCertificates,
 };
 use serde_json::{Map, Value, json};
 
-type Server = ::redis::Connection;
+pub(super) type Server = ::redis::Connection;
+
+impl Kept for Server {
+    fn alive(&mut self) -> bool {
+        ::redis::cmd("PING").query::<String>(self).is_ok()
+    }
+
+    /// No operation changes anything about the connection itself.
+    fn reset(&mut self) -> bool {
+        true
+    }
+}
 
 fn connect(with: &Value) -> Result<Server, String> {
     let host = text_or(with, "host", "localhost").to_owned();
@@ -73,24 +84,42 @@ fn message(error: ::redis::RedisError) -> String {
     error.to_string()
 }
 
-pub(super) fn run(with: &Value, input: &Value) -> Result<Value, String> {
+pub(super) fn run(
+    with: &Value,
+    input: &Value,
+    pool: &Pool,
+    key: String,
+    most: usize,
+) -> Result<Value, String> {
     let operation = text_or(with, "operation", "info");
-    let mut server = connect(with)?;
+    let mut server = match pool.redis.take(&key) {
+        Some(server) => server,
+        None => connect(with)?,
+    };
+    // A connection that saw an error is dropped rather than kept: a reply may still be on it.
     let carry_on = flag(with, "continueOnFail");
     if operation == "info" {
         let text: String = ::redis::cmd("INFO").query(&mut server).map_err(message)?;
+        pool.redis.give(key, server, most);
         return Ok(json!([info(&text)]));
     }
     let items = items_of(input);
     let mut answers = Vec::new();
+    let mut failed = false;
     for (index, item) in items.iter().enumerate() {
         let scope = Scope { item, input };
         match one(&mut server, operation, with, &scope) {
             Ok(answer) => answers.push(answer),
-            Err(error) if carry_on => answers.push(json!({ "error": error })),
+            Err(error) if carry_on => {
+                failed = true;
+                answers.push(json!({ "error": error }));
+            }
             Err(error) if items.len() > 1 => return Err(format!("item {index}: {error}")),
             Err(error) => return Err(error),
         }
+    }
+    if !failed {
+        pool.redis.give(key, server, most);
     }
     Ok(Value::Array(answers))
 }

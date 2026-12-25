@@ -29,6 +29,7 @@ mod tls;
 mod trigger;
 mod tunnel;
 
+use pool::Kept;
 pub(crate) use pool::Pool;
 pub use trigger::Trigger;
 
@@ -218,22 +219,23 @@ pub(crate) async fn run(
             let mut connection = sqlite::connect(&file, timeout(&with)?).map_err(failed)?;
             return run(&mut connection);
         }
-        let key = connection_key(dialect, &with);
-        let mut connection = match pool.take(&key) {
+        let key = connection_key(dialect.name(), &with);
+        let mut connection = match pool.sql.take(&key) {
             Some(connection) => connection,
             None => open(dialect, &with).map_err(failed)?,
         };
         // A connection that saw an error is dropped rather than kept.
         let output = run(connection.as_mut())?;
-        let most = number(
-            &with,
-            "connectionLimit",
-            number(&with, "maxConnections", 10)?,
-        )?;
-        pool.give(key, connection, usize::try_from(most).unwrap_or(0));
+        pool.sql.give(key, connection, idle_limit(&with)?);
         Ok(output)
     })
     .await
+}
+
+/// How many idle connections to keep for one kind of settings.
+fn idle_limit(with: &Value) -> Result<usize, String> {
+    let most = number(with, "connectionLimit", number(with, "maxConnections", 10)?)?;
+    Ok(usize::try_from(most).unwrap_or(0))
 }
 
 /// A new connection to a server, through an SSH tunnel when the settings ask for one.
@@ -243,7 +245,7 @@ fn open(dialect: Dialect, with: &Value) -> Result<Box<dyn Connection + Send>, St
     let connection: Box<dyn Connection + Send> = match dialect {
         Dialect::MySql => Box::new(mysql::connect(with, local)?),
         Dialect::MsSql => Box::new(mssql::connect(with, local)?),
-        Dialect::Oracle => oracle_connection(with)?,
+        Dialect::Oracle => oracle_connection(with, local)?,
         _ => Box::new(postgres::connect(with, local)?),
     };
     Ok(match tunnel {
@@ -256,15 +258,15 @@ fn open(dialect: Dialect, with: &Value) -> Result<Box<dyn Connection + Send>, St
 }
 
 #[cfg(feature = "oracle")]
-fn oracle_connection(with: &Value) -> Result<Box<dyn Connection + Send>, String> {
-    if tunnel::wanted(with) {
-        return Err("an SSH tunnel is not supported for Oracle".to_owned());
-    }
-    Ok(Box::new(oracle::connect(with)?))
+fn oracle_connection(
+    with: &Value,
+    tunnel: Option<u16>,
+) -> Result<Box<dyn Connection + Send>, String> {
+    Ok(Box::new(oracle::connect(with, tunnel)?))
 }
 
 #[cfg(not(feature = "oracle"))]
-fn oracle_connection(_: &Value) -> Result<Box<dyn Connection + Send>, String> {
+fn oracle_connection(_: &Value, _: Option<u16>) -> Result<Box<dyn Connection + Send>, String> {
     Err("this build has no Oracle driver; build with the `oracle` feature".to_owned())
 }
 
@@ -317,7 +319,7 @@ fn tunnel_for(dialect: Dialect, with: &Value) -> Result<Option<tunnel::Tunnel>, 
 }
 
 /// What tells one kind of connection from another: every setting that shapes it.
-fn connection_key(dialect: Dialect, with: &Value) -> String {
+fn connection_key(kind: &str, with: &Value) -> String {
     const SETTINGS: &[&str] = &[
         "host",
         "port",
@@ -342,9 +344,18 @@ fn connection_key(dialect: Dialect, with: &Value) -> String {
         "privateKey",
         "passphrase",
         "sshHostFingerprint",
+        "connectionTimeout",
+        "connectTimeout",
+        "requestTimeout",
+        "domain",
+        "disableTlsVerification",
+        "configurationType",
+        "ca",
+        "cert",
+        "key",
     ];
     let settings: Vec<&Value> = SETTINGS.iter().map(|key| &with[*key]).collect();
-    format!("{} {}", dialect.name(), json!(settings))
+    format!("{kind} {}", json!(settings))
 }
 
 /// A folder of its own that only this user can read, removed when dropped.
@@ -402,13 +413,19 @@ async fn run_store(
         }
     }
     let input = input.clone();
+    let pool = session.connections.clone();
     blocking(move || {
+        let failed = |error: String| format!("{node}: {error}");
+        let most = idle_limit(&with).map_err(failed)?;
         if redis {
-            redis::run(&with, &input)
+            // A Redis node's `key` is the entry it works on, not a connection setting.
+            let mut settings = with.clone();
+            settings["key"] = Value::Null;
+            redis::run(&with, &input, &pool, connection_key(node, &settings), most)
         } else {
-            mongo::run(&with, &input)
+            mongo::run(&with, &input, &pool, connection_key(node, &with), most)
         }
-        .map_err(|error| format!("{node}: {error}"))
+        .map_err(failed)
     })
     .await
 }

@@ -24,6 +24,7 @@ fn node(
 /// The same scenario for every database. `key` is how it declares a numbered primary key.
 fn scenario(name: &str, connection: &Value, session: &Session, key: &str) {
     let mysql = name == "core.mysql";
+    let mssql = name == "core.microsoftSql";
     let ok = |settings: Value, input: Value| {
         node(session, name, connection, settings.clone(), &input)
             .unwrap_or_else(|error| panic!("{name} {settings}: {error}"))
@@ -51,6 +52,8 @@ fn scenario(name: &str, connection: &Value, session: &Session, key: &str) {
     };
     let table = if mysql {
         "`ows people`"
+    } else if mssql {
+        "[ows people]"
     } else {
         "\"ows people\""
     };
@@ -147,10 +150,13 @@ fn scenario(name: &str, connection: &Value, session: &Session, key: &str) {
         );
         assert!(error.contains("does not exist"), "{error}");
     }
-    ok(
-        json!({"operation": "insert", "table": "ows people", "skipOnConflict": true}),
-        json!({"name": "Ada", "age": 1}),
-    );
+    // Microsoft SQL has no such clause.
+    if !mssql {
+        ok(
+            json!({"operation": "insert", "table": "ows people", "skipOnConflict": true}),
+            json!({"name": "Ada", "age": 1}),
+        );
+    }
 
     // Several rows are written together or not at all, unless each is on its own.
     let clashing = json!([{"name": "Di"}, {"name": "Ada"}, {"name": "Ed"}]);
@@ -249,7 +255,7 @@ fn scenario(name: &str, connection: &Value, session: &Session, key: &str) {
     assert_eq!(count[0]["n"], expected);
 
     // A bulk insert, with text that is awkward in its tab separated form.
-    if name != "core.sqlite" {
+    if mysql || name == "core.postgres" {
         let odd = "tab\there\nline \\N \\ end";
         let loaded = node(
             session,
@@ -696,6 +702,82 @@ fn mysql() {
 }
 
 #[test]
+fn microsoft_sql() {
+    let Some(connection) = server("OWS_TEST_MSSQL") else {
+        return;
+    };
+    let session = open_session();
+    scenario(
+        "core.microsoftSql",
+        &connection,
+        &session,
+        "INT IDENTITY(1,1) PRIMARY KEY",
+    );
+    let run = |settings: Value| {
+        node(
+            &session,
+            "core.microsoftSql",
+            &connection,
+            settings,
+            &json!({}),
+        )
+    };
+    let query = |sql: &str| run(json!({"operation": "executeQuery", "query": sql}));
+    let sql = "SELECT CAST(1 AS bit) AS flag, CAST(7 AS tinyint) AS small, \
+               CAST(9007199254740993 AS bigint) AS big, CAST(1.50 AS decimal(5,2)) AS exact, \
+               CAST(2.5 AS float) AS float, N'Ω' AS text, CAST('2026-01-31' AS date) AS day, \
+               CAST('2026-01-31 10:20:30' AS datetime2) AS moment, \
+               CAST(0x00ff AS varbinary(2)) AS bytes, CAST(NULL AS int) AS nothing";
+    assert_eq!(
+        query(sql).unwrap(),
+        json!([{
+            "flag": true, "small": 7, "big": "9007199254740993", "exact": "1.50", "float": 2.5,
+            "text": "Ω", "day": "2026-01-31", "moment": "2026-01-31 10:20:30", "bytes": "AP8=",
+            "nothing": null
+        }])
+    );
+    // The connection is kept for the next task.
+    query(
+        "CREATE OR ALTER VIEW ows_session AS SELECT CONVERT(varchar(40), connection_id) AS id \
+         FROM sys.dm_exec_connections WHERE session_id = @@SPID",
+    )
+    .unwrap();
+    let session_id = || run(json!({"operation": "select", "table": "ows_session"})).unwrap();
+    let first = session_id();
+    assert_eq!(session_id(), first);
+    // A query may set options or change databases, so its connection is not kept.
+    query("SET LANGUAGE French").unwrap();
+    assert_eq!(
+        query("SELECT @@LANGUAGE AS language").unwrap(),
+        json!([{"language": "us_english"}])
+    );
+    // Through SSH.
+    if let Some(tunnels) = server("OWS_TEST_SSH") {
+        for tunnel in tunnels.as_array().unwrap() {
+            let mut through = connection.clone();
+            for (key, value) in tunnel.as_object().unwrap() {
+                through[key.as_str()] = value.clone();
+            }
+            let answer = node(
+                &session,
+                "core.microsoftSql",
+                &through,
+                json!({"operation": "select", "table": "ows_session"}),
+                &json!({}),
+            )
+            .unwrap();
+            assert!(answer[0]["id"].is_string(), "{answer}");
+        }
+    }
+    // What a failed statement left behind does not reach the next task.
+    let error = query("BEGIN TRANSACTION; SELECT 1 / 0").unwrap_err();
+    assert!(error.contains("Divide by zero"), "{error}");
+    assert_eq!(query("SELECT @@TRANCOUNT AS n").unwrap(), json!([{"n": 0}]));
+    let error = query("SELECT 1\nSELEC 2").unwrap_err();
+    assert!(error.starts_with("Microsoft SQL: "), "{error}");
+}
+
+#[test]
 fn microsoft_sql_and_oracle_statements() {
     let sql = |dialect: Dialect, settings: Value| {
         let item = json!({"id": 1, "name": "Ada", "extra": true});
@@ -803,6 +885,12 @@ fn redis() {
         run(json!({"operation": "get", "key": key}), json!({}))[0]["propertyName"].clone()
     };
     set("ows:text", json!("hello"));
+    // The connection is kept: the server has seen no new one since.
+    let received =
+        || run(json!({"operation": "info"}), json!({}))[0]["total_connections_received"].clone();
+    let before = received();
+    set("ows:text", json!("hello"));
+    assert_eq!(received(), before);
     set("ows:hash", json!({"a": "1", "b": 2}));
     set("ows:list", json!(["x", "y"]));
     set("ows:list", json!(["x", "y"]));
@@ -933,4 +1021,66 @@ fn mongodb() {
         json!({}),
     );
     assert_eq!(deleted, json!([{"deletedCount": 1}]));
+}
+
+#[test]
+fn search_index_parameters_stand_for_whole_names_and_values() {
+    let definition = json!({"fields": [{"path": "$1", "numDimensions": "$2"}], "$1": "$1x"});
+    let filled = mongo::substituted(definition, &[json!("embedding"), json!(1536)]).unwrap();
+    assert_eq!(
+        filled,
+        json!({"fields": [{"path": "embedding", "numDimensions": 1536}], "embedding": "$1x"})
+    );
+    assert!(mongo::substituted(json!("$3"), &[]).is_err());
+}
+
+#[test]
+fn mongodb_search_indexes() {
+    // A server that has search, such as `mongodb/mongodb-atlas-local`.
+    let Some(connection) = server("OWS_TEST_MONGO_SEARCH") else {
+        return;
+    };
+    let session = open_session();
+    let run = |settings: Value| {
+        let mut with = json!({"collection": "ows_search"});
+        for (key, value) in settings.as_object().unwrap() {
+            with[key.as_str()] = value.clone();
+        }
+        node(&session, "core.mongodb", &connection, with, &json!({}))
+    };
+    // The collection has to exist first.
+    run(json!({"operation": "insert", "fields": "title"})).unwrap();
+    let _ = run(json!({"operation": "dropSearchIndex", "indexName": "ows_index"}));
+    let listed =
+        || run(json!({"operation": "listSearchIndexes", "indexName": "ows_index"})).unwrap();
+    // Dropping finishes in the background.
+    let until = |done: &dyn Fn(&Value) -> bool| {
+        for _ in 0..120 {
+            let found = listed();
+            if done(&found) {
+                return found;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        panic!("the search index did not get there: {}", listed());
+    };
+    until(&|found| found == &json!([]));
+    let created = run(json!({
+        "operation": "createSearchIndex", "indexName": "ows_index", "indexType": "search",
+        "indexDefinition": "{\"mappings\": {\"dynamic\": \"$1\"}}",
+        "indexDefinitionParameters": [false]
+    }))
+    .unwrap();
+    assert_eq!(created, json!([{"indexName": "ows_index"}]));
+    until(&|found| found[0]["status"] == "READY");
+    let updated = run(json!({
+        "operation": "updateSearchIndex", "indexName": "ows_index",
+        "indexDefinition": {"mappings": {"dynamic": true}}
+    }))
+    .unwrap();
+    assert_eq!(updated, json!([{"ows_index": true}]));
+    until(&|found| found[0]["latestDefinition"]["mappings"]["dynamic"] == true);
+    let dropped = run(json!({"operation": "dropSearchIndex", "indexName": "ows_index"})).unwrap();
+    assert_eq!(dropped, json!([{"ows_index": true}]));
+    until(&|found| found == &json!([]));
 }

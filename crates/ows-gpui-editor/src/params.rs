@@ -1215,9 +1215,32 @@ const MONGODB: &[Param] = &[
             ("findOneAndReplace", "Find and replace"),
             ("delete", "Delete"),
             ("aggregate", "Aggregate"),
+            ("listSearchIndexes", "List search indexes"),
+            ("createSearchIndex", "Create search index"),
+            ("updateSearchIndex", "Update search index"),
+            ("dropSearchIndex", "Drop search index"),
         ]),
     ),
     p("collection", "Collection", Text),
+    p("indexName", "Index name", Text).optional().when(
+        "operation",
+        &[
+            "listSearchIndexes",
+            "createSearchIndex",
+            "updateSearchIndex",
+            "dropSearchIndex",
+        ],
+    ),
+    p(
+        "indexType",
+        "Index type",
+        Choice(&[("vectorSearch", "Vector search"), ("search", "Search")]),
+    )
+    .optional()
+    .when("operation", &["createSearchIndex"]),
+    p("indexDefinition", "Index definition (JSON)", Code)
+        .optional()
+        .when("operation", &["createSearchIndex", "updateSearchIndex"]),
     p("query", "Query (JSON)", Code).when("operation", &["find", "delete", "aggregate"]),
     p("fields", "Fields", Text)
         .hint("Separated by commas.")

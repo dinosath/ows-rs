@@ -26,6 +26,10 @@ mod util;
 
 #[cfg(not(target_family = "wasm"))]
 pub use database::Trigger as PostgresTrigger;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use database::VARIABLES;
+#[cfg(not(target_family = "wasm"))]
+pub use database::{AppDatabase, AppDialect, AppStatement};
 pub use runtime::{NODES, register};
 pub use script::run_code;
 pub use state::Session;
@@ -122,6 +126,7 @@ pub fn is_raw_parameter(name: &str, key: &str) -> bool {
                     | "valuesToSend"
                     | "startAfter"
                     | "params"
+                    | "statements"
             ) || (key == "columns" && is_database(name))
         }
     }
@@ -130,7 +135,12 @@ pub fn is_raw_parameter(name: &str, key: &str) -> bool {
 fn is_database(name: &str) -> bool {
     matches!(
         name,
-        "core.postgres" | "core.mysql" | "core.sqlite" | "core.microsoftSql" | "core.oracle"
+        "core.database"
+            | "core.postgres"
+            | "core.mysql"
+            | "core.sqlite"
+            | "core.microsoftSql"
+            | "core.oracle"
     )
 }
 
@@ -193,6 +203,11 @@ pub async fn run(
         "core.ftp" | "core.git" | "core.ldap" | "core.sendEmail" | "core.ssh" => {
             system::run(name, with, input, session).await
         }
+        #[cfg(not(target_family = "wasm"))]
+        "core.database" => match session.app_database() {
+            Some(database) => database::app::run(with, input, database).await,
+            None => Err("`core.database` needs a program that lends it a database".to_owned()),
+        },
         #[cfg(not(target_family = "wasm"))]
         "core.microsoftSql" | "core.mongodb" | "core.mysql" | "core.oracle" | "core.postgres"
         | "core.redis" | "core.sqlite" => database::run(name, with, input, session).await,

@@ -15,6 +15,7 @@
 //! The connection settings may be kept apart from the node, in `credentials`: an object, or the
 //! JSON text of a secret, such as `${ $secrets.database }`. A setting of the node itself wins.
 
+pub(crate) mod app;
 mod mongo;
 mod mssql;
 mod mysql;
@@ -29,6 +30,7 @@ mod tls;
 mod trigger;
 mod tunnel;
 
+pub use app::{AppDatabase, AppDialect, AppStatement};
 use pool::Kept;
 pub(crate) use pool::Pool;
 pub use trigger::Trigger;
@@ -99,7 +101,7 @@ impl Dialect {
 }
 
 /// One statement to run and the values it binds.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Statement {
     /// The rows of a bulk insert, which `sql` reads: PostgreSQL's `COPY`, MySQL's `LOAD DATA`.
     bulk: Option<Vec<Vec<Value>>>,
@@ -196,7 +198,7 @@ pub(crate) async fn run(
     }
     // The path of a SQLite database is checked here, where the session is.
     let file = match dialect {
-        Dialect::Sqlite => Some(session.disk_path(text_or(with, "database", "database.db"))?),
+        Dialect::Sqlite => Some(session.database_path(text_or(with, "database", "database.db"))?),
         _ => None,
     };
     let with = with.clone();
@@ -455,7 +457,11 @@ fn flatten_options(with: &Value, input: &Value) -> Result<Value, String> {
     let Some(Value::Object(options)) = with.get("options").cloned() else {
         return Ok(with);
     };
-    let scope = Scope { item: input, input };
+    let scope = Scope {
+        item: input,
+        input,
+        variables: None,
+    };
     for (key, value) in options {
         with[key.as_str()] = if key == "queryReplacement" {
             value
@@ -510,7 +516,7 @@ fn execute(
     for (index, statement) in statements.iter().enumerate() {
         let result = connection
             .run(statement, atomic)
-            .and_then(|ran| output(dialect, statement.output, ran))
+            .and_then(|ran| execute_output(dialect, statement.output, ran))
             .map(|produced| {
                 if detailed {
                     vec![json!({ "sql": statement.sql, "data": produced })]
@@ -548,7 +554,7 @@ fn execute(
     Ok(Value::Array(items))
 }
 
-fn output(dialect: Dialect, output: Output, ran: Ran) -> Result<Vec<Value>, String> {
+fn execute_output(dialect: Dialect, output: Output, ran: Ran) -> Result<Vec<Value>, String> {
     let success = |ran: &Ran| {
         let mut item = Map::from_iter([("success".to_owned(), json!(true))]);
         // MySQL cannot return the rows it wrote, so it says how many there were.
@@ -592,10 +598,32 @@ fn plan(dialect: Dialect, with: &Value, input: &Value) -> Result<Vec<Statement>,
         return bulk_insert(dialect, with, &items, input)
             .map_err(|error| format!("{node}: {error}"));
     }
+    if operation == "createTable" {
+        return items
+            .iter()
+            .map(|item| {
+                create_table(
+                    dialect,
+                    with,
+                    &Scope {
+                        item,
+                        input,
+                        variables: with[VARIABLES].as_object(),
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(|all| all.concat())
+            .map_err(|error| format!("{node}: {error}"));
+    }
     let statements: Vec<Statement> = items
         .iter()
         .map(|item| {
-            let scope = Scope { item, input };
+            let scope = Scope {
+                item,
+                input,
+                variables: with[VARIABLES].as_object(),
+            };
             match operation {
                 // n8n's Oracle node calls it `execute`.
                 "executeQuery" | "execute" => execute_query(dialect, with, &scope),
@@ -627,7 +655,11 @@ fn bulk_insert(
     }
     let mut groups: Vec<(Vec<String>, Vec<Vec<Value>>, String)> = Vec::new();
     for item in items {
-        let scope = Scope { item, input };
+        let scope = Scope {
+            item,
+            input,
+            variables: with[VARIABLES].as_object(),
+        };
         let (row, _) = row(with, &scope)?;
         if row.is_empty() {
             return Err("a bulk insert needs at least one column in each row".to_owned());
@@ -693,10 +725,15 @@ fn tabbed(rows: &[Vec<Value>], field: impl Fn(&Value, usize) -> Option<String>) 
     text.into_bytes()
 }
 
+/// Where `core.database` is handed the workflow's variables among its parameters.
+pub(crate) const VARIABLES: &str = "$variables";
+
 /// What the expressions of one item see.
 struct Scope<'a> {
     item: &'a Value,
     input: &'a Value,
+    /// The workflow's own variables, which `core.database` is given.
+    variables: Option<&'a Map<String, Value>>,
 }
 
 impl Scope<'_> {
@@ -727,7 +764,8 @@ impl Scope<'_> {
     fn evaluate(&self, source: &str) -> Result<Value, String> {
         let parsed = ows_expressions::parse(source)
             .map_err(|error| format!("invalid expression `{source}`: {error}"))?;
-        let variables = Map::from_iter([
+        let mut variables = self.variables.cloned().unwrap_or_default();
+        variables.extend([
             // n8n's name for the item.
             ("json".to_owned(), self.item.clone()),
             ("item".to_owned(), self.item.clone()),
@@ -1300,6 +1338,61 @@ fn list_columns(dialect: Dialect, with: &Value, scope: &Scope) -> Result<Stateme
     Ok(statement.finish(Output::Rows))
 }
 
+/// `CREATE TABLE IF NOT EXISTS` from `columns`: each with a `name`, a `type` (`integer`, `number`,
+/// `boolean`, `string` or `json`) and optionally `primaryKey`, `required` and `unique`. Unique
+/// indexes are also added to a table that already exists.
+fn create_table(dialect: Dialect, with: &Value, scope: &Scope) -> Result<Vec<Statement>, String> {
+    if !matches!(dialect, Dialect::Postgres | Dialect::Sqlite) {
+        return Err("`createTable` is available for Postgres and SQLite".to_owned());
+    }
+    let quoted = table(dialect, with, scope)?;
+    let bare = name(with, "table", scope)?;
+    let given = scope.resolve(&with["columns"])?;
+    let columns = given
+        .as_array()
+        .filter(|columns| !columns.is_empty())
+        .ok_or("`columns` must be a list of columns")?;
+    let mut definitions = Vec::new();
+    let mut indexes = Vec::new();
+    for column in columns {
+        let column_name = text(column, "name");
+        let quoted_column = dialect.quote(column_name)?;
+        let primary = column["primaryKey"].as_bool() == Some(true);
+        let kind = match text(column, "type") {
+            "integer" if primary && dialect == Dialect::Postgres => "SERIAL",
+            "integer" => "INTEGER",
+            "number" => "DOUBLE PRECISION",
+            "boolean" => "BOOLEAN",
+            "string" | "json" => "TEXT",
+            other => return Err(format!("there is no column type `{other}`")),
+        };
+        definitions.push(format!(
+            "{quoted_column} {kind}{}{}",
+            if primary { " PRIMARY KEY" } else { "" },
+            if column["required"].as_bool() == Some(true) {
+                " NOT NULL"
+            } else {
+                ""
+            }
+        ));
+        if column["unique"].as_bool() == Some(true) {
+            let index = dialect.quote(&format!("{bare}_{column_name}_unique"))?;
+            indexes.push(format!(
+                "CREATE UNIQUE INDEX IF NOT EXISTS {index} ON {quoted} ({quoted_column})"
+            ));
+        }
+    }
+    let mut statements = vec![format!(
+        "CREATE TABLE IF NOT EXISTS {quoted} ({})",
+        definitions.join(", ")
+    )];
+    statements.extend(indexes);
+    Ok(statements
+        .into_iter()
+        .map(|sql| Builder::new(dialect, sql).finish(Output::Success))
+        .collect())
+}
+
 /// The columns and values an insert, update or upsert writes, and those it matches rows on.
 ///
 /// They are read from `dataMode`, `valuesToSend` and `columnsToMatchOn`, or from n8n's newer
@@ -1470,6 +1563,17 @@ fn write(
         statement.push(")");
     }
     if operation == "upsert" {
+        // `keepColumns` are only written by the insert; `greatestColumns` never go down.
+        let resolved = |key: &str| -> Result<Vec<String>, String> {
+            Ok(names(&json!({ key: scope.resolve(&with[key])? }), key))
+        };
+        let keep = resolved("keepColumns")?;
+        let greatest = resolved("greatestColumns")?;
+        let changed: Vec<(&String, &Value)> = changed
+            .iter()
+            .filter(|(column, _)| !keep.contains(column))
+            .copied()
+            .collect();
         let assignments = |to: fn(&str) -> String| -> Result<String, String> {
             let assignments: Vec<String> = changed
                 .iter()
@@ -1498,7 +1602,21 @@ fn write(
             if changed.is_empty() {
                 statement.push(" DO NOTHING");
             } else {
-                let update = assignments(|column| format!("excluded.{column}"))?;
+                let mut update = assignments(|column| format!("excluded.{column}"))?;
+                for (column, _) in &changed {
+                    if greatest.contains(column) {
+                        let column = dialect.quote(column)?;
+                        update = update.replacen(
+                            &format!("{column} = excluded.{column}"),
+                            &format!(
+                                "{column} = CASE WHEN excluded.{column} > {table}.{column} \
+                                 OR {table}.{column} IS NULL THEN excluded.{column} \
+                                 ELSE {table}.{column} END"
+                            ),
+                            1,
+                        );
+                    }
+                }
                 statement.push(&format!(" DO UPDATE SET {update}"));
             }
         }
@@ -1617,6 +1735,10 @@ fn delete_table(dialect: Dialect, with: &Value, scope: &Scope) -> Result<Stateme
         "delete" => {
             let mut statement = Builder::new(dialect, format!("DELETE FROM {table}"));
             statement.conditions(with, scope, false)?;
+            if flag(with, "requireRows") && matches!(dialect, Dialect::Postgres | Dialect::Sqlite) {
+                statement.push(" RETURNING *");
+                return Ok(statement.finish(Output::Rows));
+            }
             statement
         }
         // Oracle has no `IF EXISTS` before version 23.

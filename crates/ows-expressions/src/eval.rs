@@ -534,6 +534,28 @@ fn call_function(
                 Ok(vec![])
             }
         }
+        "tojson" => Ok(vec![Value::String(input.to_string())]),
+        // jq's `del`, for members of an object named directly: `del(.a, .b)`.
+        "del" => {
+            let mut object = match input {
+                Value::Object(object) => object.clone(),
+                Value::Null => return Ok(vec![Value::Null]),
+                other => {
+                    return Err(ExpressionError::type_error(format!(
+                        "del expects an object, got `{other}`"
+                    )));
+                }
+            };
+            for path in args {
+                match path {
+                    Expr::Field(base, name) if matches!(**base, Expr::Identity) => {
+                        object.remove(name);
+                    }
+                    _ => return Err(ExpressionError::eval("del takes members such as `.name`")),
+                }
+            }
+            Ok(vec![Value::Object(object)])
+        }
         "join" => {
             let sep_arg = args.first().map(|e| eval(e, input, env)).transpose()?;
             let sep = sep_arg
@@ -841,5 +863,20 @@ pub(crate) fn collapse(mut stream: Vec<Value>) -> Value {
     match stream.len() {
         0 | 1 => stream.pop().unwrap_or(Value::Null),
         _ => Value::Array(stream),
+    }
+}
+
+#[cfg(test)]
+mod del_tests {
+    #[test]
+    fn del_removes_named_members() {
+        let expression = crate::parse("del(.a, .c)").unwrap();
+        let out = crate::eval_single(
+            &expression,
+            &serde_json::json!({"a": 1, "b": 2}),
+            &crate::Env::new(Default::default()),
+        )
+        .unwrap();
+        assert_eq!(out, serde_json::json!({"b": 2}));
     }
 }

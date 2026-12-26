@@ -135,7 +135,11 @@ pub(super) fn run(
     let items = items_of(input);
     let mut answers = Vec::new();
     for (index, item) in items.iter().enumerate() {
-        let scope = Scope { item, input };
+        let scope = Scope {
+            item,
+            input,
+            variables: None,
+        };
         let done = scope
             .resolve(&with["collection"])
             .and_then(|name| match name {

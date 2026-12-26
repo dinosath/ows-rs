@@ -28,6 +28,11 @@ pub struct Session {
     /// Database connections kept open between tasks.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) connections: std::sync::Arc<crate::database::Pool>,
+    #[cfg(not(target_family = "wasm"))]
+    app_database: Option<std::sync::Arc<dyn crate::AppDatabase>>,
+    /// SQLite files outside the files folder that the host has set up by name.
+    #[cfg(not(target_family = "wasm"))]
+    database_files: Vec<PathBuf>,
 }
 
 /// A lock that a panic elsewhere does not spoil: what it guards is only ever replaced whole.
@@ -41,6 +46,41 @@ impl Session {
     pub fn with_files_in(mut self, folder: PathBuf) -> Self {
         self.files_dir = Some(folder);
         self
+    }
+
+    /// Lets `core.sqlite` open this one file, wherever it is. The host names it, not the
+    /// workflow.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn allowing_database_file(mut self, file: PathBuf) -> Self {
+        self.database_files.push(file);
+        self
+    }
+
+    /// Where the SQLite database a node names is.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn database_path(&self, name: &str) -> Result<PathBuf, String> {
+        match self
+            .database_files
+            .iter()
+            .find(|file| file.as_os_str() == name)
+        {
+            Some(file) => Ok(file.clone()),
+            None => self.disk_path(name),
+        }
+    }
+
+    /// Lends `database` to the `core.database` node.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn with_app_database(mut self, database: std::sync::Arc<dyn crate::AppDatabase>) -> Self {
+        self.app_database = Some(database);
+        self
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn app_database(&self) -> Option<&dyn crate::AppDatabase> {
+        self.app_database.as_deref()
     }
 
     /// Lets workflows run programs and use SSH on this machine. Off unless the person running

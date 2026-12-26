@@ -48,6 +48,7 @@ pub const NODES: &[&str] = &[
     "core.ldap",
     "core.sendEmail",
     "core.ssh",
+    "core.database",
     "core.mysql",
     "core.postgres",
     "core.sqlite",
@@ -92,10 +93,23 @@ impl Node {
         let variables = request.context.as_variable_map();
         let with = Value::Object(request.args.into_iter().collect());
         let failed = |error: String| ows::error::runtime_error(error);
-        let with = resolve_parameters(self.name, &with, input, &variables).map_err(failed)?;
+        #[allow(unused_mut)]
+        let mut with = resolve_parameters(self.name, &with, input, &variables).map_err(failed)?;
+        #[cfg(not(target_family = "wasm"))]
+        if self.name == "core.database" {
+            with[crate::VARIABLES] = Value::Object(variables.clone());
+        }
         run(self.name, &with, input, &self.session, self.host.as_ref())
             .await
-            .map_err(failed)
+            .map_err(|error| {
+                let database = self.name == "core.database";
+                let mut error = failed(error);
+                // What the database refuses (a duplicate, a missing row) is the caller's doing.
+                if database {
+                    error.problem.status = 400;
+                }
+                error
+            })
     }
 }
 

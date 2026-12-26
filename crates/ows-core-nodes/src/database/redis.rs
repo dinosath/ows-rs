@@ -107,7 +107,11 @@ pub(super) fn run(
     let mut answers = Vec::new();
     let mut failed = false;
     for (index, item) in items.iter().enumerate() {
-        let scope = Scope { item, input };
+        let scope = Scope {
+            item,
+            input,
+            variables: None,
+        };
         match one(&mut server, operation, with, &scope) {
             Ok(answer) => answers.push(answer),
             Err(error) if carry_on => {
